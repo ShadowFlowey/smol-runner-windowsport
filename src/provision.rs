@@ -17,6 +17,7 @@ const LAUNCH_SCRIPT: &str = r#"#!/bin/sh
 # Set up a *private* display. Nothing from the host X/Wayland session is
 # mounted into this namespace, so the guest cannot see or control the host UI.
 mkdir -p /run/vnc /tmp /tmp/.X11-unix
+chmod 1777 /tmp /tmp/.X11-unix
 rm -f /run/vnc/vnc.sock
 # Do not let the host's Wayland session leak into the guest.
 unset WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP
@@ -62,6 +63,7 @@ impl Provisioner {
     pub fn ensure(&self) -> Result<()> {
         if self.is_ready() {
             self.status("Alpine rootfs is already installed");
+            self.install_glibc()?;
             // Keep the in-guest script in sync with this version of the app.
             self.write_launch_script()?;
             return Ok(());
@@ -87,6 +89,7 @@ impl Provisioner {
         self.status("Installing gcompat and display tools (apk)…");
         self.configure_repositories()?;
         self.install_packages()?;
+        self.install_glibc()?;
 
         self.write_launch_script()?;
 
@@ -95,7 +98,62 @@ impl Provisioner {
             format!("provisioned by {}\n", config::APP_NAME),
         )?;
         self.status("Alpine is ready");
-        self.log("gcompat + Xvfb + x11vnc + socat + twm installed".to_string());
+        self.log("glibc + gcompat + Xvfb + x11vnc + socat + twm installed".to_string());
+        Ok(())
+    }
+
+    /// Install a real glibc runtime alongside musl. gcompat alone does not
+    /// provide newer symbols required by many AppImages.
+    fn install_glibc(&self) -> Result<()> {
+        if self
+            .rootfs
+            .join("usr/glibc-compat/lib/ld-linux-x86-64.so.2")
+            .exists()
+        {
+            return Ok(());
+        }
+
+        self.status("Installing glibc for modern AppImages…");
+        let root = self.rootfs.to_string_lossy().to_string();
+        let script = r#"set -e
+apk add --no-cache curl >/dev/null
+curl -fsSL --retry 3 https://raw.githubusercontent.com/dalet-oss/alpine-glibc/master/alpine-packaging-rsa.pub -o /etc/apk/keys/alpine-packaging-rsa.pub
+curl -fsSL --retry 3 https://github.com/dalet-oss/alpine-glibc/releases/download/2.44-amd64-r1/glibc-2.44.apk -o /tmp/glibc.apk
+curl -fsSL --retry 3 https://github.com/dalet-oss/alpine-glibc/releases/download/2.44-amd64-r1/glibc-bin-2.44.apk -o /tmp/glibc-bin.apk
+apk add --no-cache --force-overwrite /tmp/glibc.apk /tmp/glibc-bin.apk >/dev/null
+rm -f /tmp/glibc.apk /tmp/glibc-bin.apk
+test -x /usr/glibc-compat/lib/ld-linux-x86-64.so.2
+"#;
+
+        let status = Command::new("bwrap")
+            .args([
+                "--bind",
+                &root,
+                "/",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+                "--ro-bind-try",
+                "/etc/resolv.conf",
+                "/etc/resolv.conf",
+                "--setenv",
+                "PATH",
+                "/usr/sbin:/usr/bin:/sbin:/bin",
+                "--setenv",
+                "HOME",
+                "/root",
+                "/bin/sh",
+                "-c",
+                script,
+            ])
+            .status()
+            .context("installing glibc in Alpine rootfs")?;
+        if !status.success() {
+            bail!("could not install signed glibc runtime (status {status})");
+        }
         Ok(())
     }
 
@@ -135,24 +193,21 @@ impl Provisioner {
         Ok(())
     }
 
-    /// Make sure both `main` and `community` are enabled (x11vnc/openbox live
-    /// in community). Plain HTTP is fine because apk verifies package
-    /// signatures itself and it removes the need for CA certificates at this
-    /// early stage.
+    /// Make sure both `main` and `community` are enabled (x11vnc/twm live in
+    /// community).
     fn configure_repositories(&self) -> Result<()> {
         let apk_dir = self.rootfs.join("etc").join("apk");
         fs::create_dir_all(&apk_dir)?;
         fs::write(
             apk_dir.join("repositories"),
-            "http://dl-cdn.alpinelinux.org/alpine/latest-stable/main\n\
-             http://dl-cdn.alpinelinux.org/alpine/latest-stable/community\n",
+            "https://dl-cdn.alpinelinux.org/alpine/latest-stable/main\n\
+             https://dl-cdn.alpinelinux.org/alpine/latest-stable/community\n",
         )?;
         Ok(())
     }
 
-    /// Run `apk add` inside a writable bwrap sandbox. Network is intentionally
-    /// shared *only* for this one provisioning step; the real app sandbox later
-    /// uses `--unshare-all`.
+    /// Run `apk add` inside a writable bwrap sandbox with the host network.
+    /// The real app sandbox later uses `--unshare-all`.
     fn install_packages(&self) -> Result<()> {
         let root = self.rootfs.to_string_lossy().to_string();
         let pkgs = config::PACKAGES.join(" ");

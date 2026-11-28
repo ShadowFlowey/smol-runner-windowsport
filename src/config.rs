@@ -29,6 +29,7 @@ pub const PACKAGES: &[&str] = &[
     "socat",        // bridges the sandboxed VNC port to a host Unix socket
     "twm",          // tiny window manager for GUI AppImages
     "bash",         // many AppImage AppRun scripts need /bin/bash
+    "curl",          // fetch the signed glibc runtime for AppImages
     "ttf-freefont", // basic fonts
 ];
 

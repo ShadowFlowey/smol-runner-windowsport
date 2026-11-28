@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Headless backend used by the Windows GUI inside WSL2.
 # This script is embedded into the Windows executable and installed
-# automatically on first launch. Protocol: one JSON event per stdout line.
+# automatically on first launch. JSON events use stderr; stdout carries RFB.
 set -uo pipefail
 
-CDN="http://dl-cdn.alpinelinux.org/alpine/latest-stable"
+CDN="https://dl-cdn.alpinelinux.org/alpine/latest-stable"
 PACKAGES="gcompat xvfb x11vnc socat twm bash ttf-freefont"
+GLIBC_VERSION="2.44"
+GLIBC_TAG="2.44-amd64-r1"
 
 json_escape() {
     local s="$1"
@@ -23,11 +25,31 @@ emit_progress() { printf '{"event":"progress","value":%s}\n' "$1" >&2; }
 emit_event() { printf '{"event":"%s"}\n' "$1" >&2; }
 fail() { emit error "$1"; exit 1; }
 
+install_glibc() {
+    local rootfs="$1"
+    [ -x "$rootfs/usr/glibc-compat/lib/ld-linux-x86-64.so.2" ] && return 0
+
+    emit status "Устанавливаем glibc для современных AppImage…"
+    bwrap --bind "$rootfs" / --proc /proc --dev /dev --tmpfs /tmp \
+        --ro-bind-try /etc/resolv.conf /etc/resolv.conf \
+        --setenv PATH /usr/sbin:/usr/bin:/sbin:/bin --setenv HOME /root \
+        /bin/sh -c "set -e; \
+          apk add --no-cache curl >/dev/null; \
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/dalet-oss/alpine-glibc/master/alpine-packaging-rsa.pub -o /etc/apk/keys/alpine-packaging-rsa.pub; \
+          curl -fsSL --retry 3 https://github.com/dalet-oss/alpine-glibc/releases/download/$GLIBC_TAG/glibc-$GLIBC_VERSION.apk -o /tmp/glibc.apk; \
+          curl -fsSL --retry 3 https://github.com/dalet-oss/alpine-glibc/releases/download/$GLIBC_TAG/glibc-bin-$GLIBC_VERSION.apk -o /tmp/glibc-bin.apk; \
+          apk add --no-cache --force-overwrite /tmp/glibc.apk /tmp/glibc-bin.apk >/dev/null; \
+          rm -f /tmp/glibc.apk /tmp/glibc-bin.apk; \
+          test -x /usr/glibc-compat/lib/ld-linux-x86-64.so.2" \
+        || fail "не удалось установить glibc для AppImage"
+}
+
 write_launch_script() {
     local rootfs="$1"
     cat > "$rootfs/launch.sh" <<'LAUNCH'
 #!/bin/sh
 mkdir -p /run/vnc /tmp /tmp/.X11-unix
+chmod 1777 /tmp /tmp/.X11-unix
 rm -f /run/vnc/vnc.sock
 unset WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP
 Xvfb :99 -screen 0 1280x800x24 -nolisten tcp &
@@ -47,6 +69,7 @@ provision() {
     local install_dir="$1"
     local rootfs="$install_dir/alpine-rootfs"
     if [ -f "$rootfs/.alpine-launcher-ready" ] && [ -x "$rootfs/bin/busybox" ]; then
+        install_glibc "$rootfs" || return 1
         write_launch_script "$rootfs"
         emit status "Alpine rootfs is already installed"
         return 0
@@ -81,6 +104,8 @@ provision() {
         --setenv PATH /usr/sbin:/usr/bin:/sbin:/bin --setenv HOME /root \
         /bin/sh -c "set -e; apk add --no-cache $PACKAGES >/dev/null" \
         || fail "apk install failed (are user namespaces enabled?)"
+
+    install_glibc "$rootfs" || return 1
 
     write_launch_script "$rootfs"
     printf 'provisioned by Alpine Launcher\n' > "$rootfs/.alpine-launcher-ready"
