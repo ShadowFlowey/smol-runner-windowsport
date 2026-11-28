@@ -62,6 +62,16 @@ ensure_runtime_packages() {
     printf 'runtime packages installed\n' > "$rootfs/.alpine-launcher-runtime-ready"
 }
 
+ensure_guest_identity() {
+    local rootfs="$1"
+    if ! awk -F: '$3 == 1000 { found=1 } END { exit !found }' "$rootfs/etc/passwd"; then
+        printf 'launcher-user:x:1000:1000:Alpine Launcher:/home/user:/bin/sh\n' >> "$rootfs/etc/passwd"
+    fi
+    if ! awk -F: '$3 == 1000 { found=1 } END { exit !found }' "$rootfs/etc/group"; then
+        printf 'launcher-user:x:1000:\n' >> "$rootfs/etc/group"
+    fi
+}
+
 write_launch_script() {
     local rootfs="$1"
     cat > "$rootfs/launch.sh" <<'LAUNCH'
@@ -92,6 +102,7 @@ provision() {
     if [ -f "$rootfs/.alpine-launcher-ready" ] && [ -x "$rootfs/bin/busybox" ]; then
         ensure_runtime_packages "$rootfs" || return 1
         install_glibc "$rootfs" || return 1
+        ensure_guest_identity "$rootfs"
         write_launch_script "$rootfs"
         emit status "Alpine rootfs is already installed"
         return 0
@@ -129,6 +140,7 @@ provision() {
 
     ensure_runtime_packages "$rootfs" || return 1
     install_glibc "$rootfs" || return 1
+    ensure_guest_identity "$rootfs"
 
     write_launch_script "$rootfs"
     printf 'provisioned by Alpine Launcher\n' > "$rootfs/.alpine-launcher-ready"

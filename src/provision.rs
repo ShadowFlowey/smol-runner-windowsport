@@ -1,7 +1,7 @@
 //! Provisioning of the Alpine Linux rootfs and preparation of AppImages.
 
 use anyhow::{bail, Context, Result};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -68,6 +68,7 @@ impl Provisioner {
             self.status("Alpine rootfs is already installed");
             self.install_runtime_packages()?;
             self.install_glibc()?;
+            self.ensure_guest_identity()?;
             // Keep the in-guest script in sync with this version of the app.
             self.write_launch_script()?;
             return Ok(());
@@ -95,6 +96,7 @@ impl Provisioner {
         self.install_packages()?;
         self.install_runtime_packages()?;
         self.install_glibc()?;
+        self.ensure_guest_identity()?;
 
         self.write_launch_script()?;
 
@@ -200,6 +202,30 @@ test -x /usr/glibc-compat/lib/ld-linux-x86-64.so.2
             bail!("could not install AppImage runtime packages (status {status})");
         }
         fs::write(marker, "runtime packages installed\n")?;
+        Ok(())
+    }
+
+    fn ensure_guest_identity(&self) -> Result<()> {
+        for (path, field, entry) in [
+            (
+                self.rootfs.join("etc/passwd"),
+                2,
+                "launcher-user:x:1000:1000:Alpine Launcher:/home/user:/bin/sh",
+            ),
+            (self.rootfs.join("etc/group"), 2, "launcher-user:x:1000:"),
+        ] {
+            let contents = fs::read_to_string(&path).unwrap_or_default();
+            let has_id = contents
+                .lines()
+                .any(|line| line.split(':').nth(field) == Some("1000"));
+            if !has_id {
+                let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+                if !contents.is_empty() && !contents.ends_with('\n') {
+                    file.write_all(b"\n")?;
+                }
+                writeln!(file, "{entry}")?;
+            }
+        }
         Ok(())
     }
 
