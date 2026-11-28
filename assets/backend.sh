@@ -177,39 +177,12 @@ run_session() {
     ( tail -f -n 0 "$log" 2>/dev/null | while IFS= read -r line; do emit log "$line"; done ) &
     local tail_pid=$!
 
-    # Listen immediately. socat retries UNIX-CONNECT per accepted connection,
-    # so the guest socket may appear later without delaying the TCP listener.
-    socat "TCP-LISTEN:$vnc_port,bind=0.0.0.0,fork,reuseaddr" \
-          "UNIX-CONNECT:$bridge/vnc.sock" >/dev/null 2>&1 &
-
-    socat "TCP-LISTEN:$control_port,bind=0.0.0.0,fork,reuseaddr" "OPEN:$ctrl,append,creat" >/dev/null 2>&1 &
-
-    # Диагностика: видно, создал ли гость сокет внутри песочницы.
-    (
-        for _ in $(seq 1 300); do
-            if [ -S "$bridge/vnc.sock" ]; then
-                emit log "VNC-сокет гостя готов"
-                exit 0
-            fi
-            sleep 0.2
-        done
-        emit log "ВНИМАНИЕ: гость не создал VNC-сокет за 60 секунд"
-    ) &
-
-    emit log "VNC-релей слушает tcp/$vnc_port, управление tcp/$control_port"
-    local listener_ok=0
-    for _ in $(seq 1 30); do
-        if ( exec 6<>"/dev/tcp/127.0.0.1/$vnc_port" ) 2>/dev/null; then
-            listener_ok=1
-            break
-        fi
-        sleep 0.1
-    done
-    if [ "$listener_ok" -eq 1 ]; then
-        emit log "VNC TCP listener подтверждён внутри WSL"
-    else
-        emit log "ОШИБКА: VNC TCP listener не поднялся в WSL"
-    fi
+    # Никаких TCP-портов: RFB идёт через stdin/stdout процесса wsl.exe.
+    local bridge_bin
+    bridge_bin="$(dirname "$0")/alpine-launcher-rfb-bridge"
+    "$bridge_bin" "$bridge/vnc.sock" "$ctrl" &
+    local bridge_pid=$!
+    emit log "VNC-мост запущен через stdin/stdout (без TCP/localhost)"
     emit_event ready
 
     local stopped=0
@@ -227,6 +200,7 @@ run_session() {
     local code=$?
     [ "$stopped" -eq 1 ] && code=-1
     kill "$tail_pid" 2>/dev/null || true
+    kill "$bridge_pid" 2>/dev/null || true
     rm -rf "$bridge"
     printf '{"event":"exited","code":%s}\n' "$code"
 }

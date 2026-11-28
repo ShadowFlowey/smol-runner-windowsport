@@ -97,6 +97,13 @@ export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
 # No console window for the GUI app; -L points at the Windows import libraries.
 export RUSTFLAGS="${RUSTFLAGS:-} -L native=$PREFIX/lib -C link-arg=-Wl,--subsystem,windows"
 
+# The tiny static helper is embedded into the Windows exe via include_bytes!.
+rustup target add x86_64-unknown-linux-musl 2>/dev/null || true
+RUSTFLAGS="" cargo build --release --target x86_64-unknown-linux-musl --no-default-features \
+    --features rfb-bridge --bin alpine-launcher-rfb-bridge --manifest-path "$ROOT/Cargo.toml"
+cp "$ROOT/target/x86_64-unknown-linux-musl/release/alpine-launcher-rfb-bridge" \
+    "$ROOT/assets/alpine-launcher-rfb-bridge"
+
 # Ensure sys-crate build scripts re-run pkg-config with the new environment.
 cargo clean --target "$TARGET" --manifest-path "$ROOT/Cargo.toml"
 cargo build --release --target "$TARGET" --manifest-path "$ROOT/Cargo.toml"

@@ -27,7 +27,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(windows)]
 use std::io::Write;
 #[cfg(windows)]
-use std::net::TcpStream;
+use std::process::ChildStdin;
+#[cfg(windows)]
+use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
 pub use unix_impl::*;
@@ -37,7 +39,7 @@ pub struct SandboxHandle {
     #[cfg(unix)]
     bridge_dir: PathBuf,
     #[cfg(windows)]
-    control_addr: String,
+    stdin: Arc<Mutex<ChildStdin>>,
 }
 
 impl SandboxHandle {
@@ -66,11 +68,13 @@ impl SandboxHandle {
         }
         #[cfg(windows)]
         {
-            // Ask the backend to tear down the bwrap process group inside
-            // WSL; killing wsl.exe alone would leave the guest running.
-            if let Ok(mut stream) = TcpStream::connect(&self.control_addr) {
-                let _ = stream.write_all(b"stop\n");
-                let _ = stream.flush();
+            // Команда останова идёт тем же каналом, что и RFB, через stdin
+            // wsl.exe — без TCP-портов и localhost-forwarding.
+            if let Ok(mut input) = self.stdin.lock() {
+                let _ = input.write_all(&[1]);
+                let _ = input.write_all(&4u32.to_be_bytes());
+                let _ = input.write_all(b"stop");
+                let _ = input.flush();
             }
         }
         let _ = self.child.kill();
@@ -79,11 +83,8 @@ impl SandboxHandle {
 
     /// Wrap the `wsl.exe` child started by the Windows GUI.
     #[cfg(windows)]
-    pub fn from_child(child: Child, control_addr: String) -> Self {
-        Self {
-            child,
-            control_addr,
-        }
+    pub fn from_child(child: Child, stdin: Arc<Mutex<ChildStdin>>) -> Self {
+        Self { child, stdin }
     }
 }
 

@@ -26,6 +26,8 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Sender};
+#[cfg(windows)]
+use std::sync::Arc;
 use std::thread;
 
 #[cfg(unix)]
@@ -163,6 +165,17 @@ fn main() {
         .build();
     app.connect_activate(move |app| build_ui(app, tx.clone(), rx.clone()));
     app.run();
+}
+
+/// Events the session worker needs to see for itself as well as the GUI.
+#[cfg(windows)]
+fn duplicate_event(event: &UiEvent) -> Option<UiEvent> {
+    Some(match event {
+        UiEvent::Ready => UiEvent::Ready,
+        UiEvent::Exited(code) => UiEvent::Exited(*code),
+        UiEvent::Error(text) => UiEvent::Error(text.clone()),
+        _ => return None,
+    })
 }
 
 /// Convert one protocol line emitted by the backend into a GUI event.
@@ -1530,43 +1543,114 @@ fn run_sandbox(install_dir: &Path, entry: &AppEntry, tx: &Sender<UiEvent>) -> an
     Ok(())
 }
 
-/// Try the WSL2 virtual NIC first, then localhost forwarding as a fallback.
+/// Разбирает смешанный поток stdout бэкенда: JSON-события ({...}\n) и
+/// бинарные RFB-кадры (0x00 + u32 BE + данные). RFB уходит в локальный TCP,
+/// а ввод из него — обратно в stdin процесса wsl.exe.
 #[cfg(windows)]
-fn connect_vnc(
-    host: &str,
-    port: u16,
-    tx: &Sender<UiEvent>,
-) -> anyhow::Result<(vnc::VncClient, String)> {
-    let primary = format!("{host}:{port}");
-    match vnc::VncClient::connect(&primary) {
-        Ok(client) => Ok((client, host.to_string())),
-        Err(e) => {
-            let _ = tx.send(UiEvent::Log(format!(
-                "{primary} недоступен ({e}); пробуем 127.0.0.1"
-            )));
-            let fallback = format!("127.0.0.1:{port}");
-            Ok((vnc::VncClient::connect(&fallback)?, "127.0.0.1".into()))
+fn multiplex_backend_stream(
+    mut stdout: impl Read,
+    listener: TcpListener,
+    stdin: Arc<std::sync::Mutex<std::process::ChildStdin>>,
+    gui_tx: Sender<UiEvent>,
+    local_tx: Sender<UiEvent>,
+) {
+    use std::io::Write;
+    use std::sync::Arc;
+
+    let (tcp, _) = match listener.accept() {
+        Ok(pair) => pair,
+        Err(_) => return,
+    };
+    let tcp_write = match tcp.try_clone() {
+        Ok(stream) => Arc::new(std::sync::Mutex::new(stream)),
+        Err(_) => return,
+    };
+    let mut tcp_read = match tcp.try_clone() {
+        Ok(stream) => stream,
+        Err(_) => return,
+    };
+    let stdin_read = stdin.clone();
+    thread::spawn(move || {
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match tcp_read.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut input = stdin_read.lock().unwrap();
+                    let sent = input
+                        .write_all(&[0])
+                        .and_then(|_| input.write_all(&(n as u32).to_be_bytes()))
+                        .and_then(|_| input.write_all(&buf[..n]))
+                        .and_then(|_| input.flush());
+                    if sent.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let mut tag = [0u8; 1];
+    loop {
+        if stdout.read_exact(&mut tag).is_err() {
+            break;
+        }
+        match tag[0] {
+            b'{' => {
+                let mut line = vec![tag[0]];
+                let mut byte = [0u8; 1];
+                loop {
+                    if stdout.read_exact(&mut byte).is_err() {
+                        return;
+                    }
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    line.push(byte[0]);
+                    if line.len() > 128 * 1024 {
+                        break;
+                    }
+                }
+                if let Some(event) = parse_backend_line(&String::from_utf8_lossy(&line)) {
+                    if let Some(local) = duplicate_event(&event) {
+                        let _ = local_tx.send(local);
+                    }
+                    let _ = gui_tx.send(event);
+                }
+            }
+            0 => {
+                let mut len = [0u8; 4];
+                if stdout.read_exact(&mut len).is_err() {
+                    break;
+                }
+                let size = u32::from_be_bytes(len) as usize;
+                let mut payload = vec![0u8; size];
+                if stdout.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                if let Ok(mut writer) = tcp_write.lock() {
+                    if writer.write_all(&payload).is_err() {
+                        break;
+                    }
+                    let _ = writer.flush();
+                }
+            }
+            _ => {}
         }
     }
 }
 
-/// Windows path: the GUI owns `wsl.exe`, the backend owns the sandbox. The
-/// backend reports `Ready` once its TCP VNC relay is listening; we then attach
-/// the same RFB client used on Linux and stream frames into the GTK picture.
+/// Windows path: RFB идёт через stdin/stdout wsl.exe, сетевые порты не нужны.
 #[cfg(windows)]
 fn run_sandbox(install_dir: &Path, entry: &AppEntry, tx: &Sender<UiEvent>) -> anyhow::Result<()> {
     use std::io::{BufRead, BufReader};
+    use std::sync::{Arc, Mutex};
 
     wsl::check_backend()?;
-    // Registry/AppImage copies stay on the Windows side; the backend works in
-    // its own WSL2 directory so rootfs/unpacked data get proper unix semantics.
     let wsl_dir = wsl::data_dir()?;
     let image = wsl::to_wsl_path(&apps::appimage_path(install_dir, entry))?;
-    let vnc_port = wsl::free_port()?;
-    let control_port = wsl::free_port()?;
-    // WSL2 localhost forwarding is often disabled; its virtual NIC IP is
-    // reachable from Windows directly, so use it for both VNC and stop.
-    let host = wsl::wsl_ip().unwrap_or_else(|_| "127.0.0.1".to_string());
+    // Параметры портов остаются в протоколе для совместимости со старым бэкендом.
+    let placeholder_port = wsl::free_port()?.to_string();
 
     let extra_args: Vec<String> = entry.args.split_whitespace().map(String::from).collect();
     let mut args: Vec<String> = vec![
@@ -1575,12 +1659,13 @@ fn run_sandbox(install_dir: &Path, entry: &AppEntry, tx: &Sender<UiEvent>) -> an
         entry.id.clone(),
         image,
         entry.exec_rel.clone().unwrap_or_default(),
-        vnc_port.to_string(),
-        control_port.to_string(),
+        placeholder_port.clone(),
+        placeholder_port,
     ];
     args.extend(extra_args);
 
     let mut child = wsl::spawn_backend(&args)?;
+    let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
     if let Some(stderr) = child.stderr.take() {
         let tx2 = tx.clone();
         thread::spawn(move || {
@@ -1589,47 +1674,50 @@ fn run_sandbox(install_dir: &Path, entry: &AppEntry, tx: &Sender<UiEvent>) -> an
             }
         });
     }
-    let reader = BufReader::new(child.stdout.take().unwrap());
-    let mut child = Some(child);
-    let target = format!("{host}:{vnc_port}");
-    let _ = tx.send(UiEvent::Log(format!("VNC: {target}")));
-    let mut attached = false;
+    let stdout = child.stdout.take().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let local_port = listener.local_addr()?.port();
+    let (local_tx, local_rx) = mpsc::channel::<UiEvent>();
+    let tx2 = tx.clone();
+    let stdin2 = stdin.clone();
+    thread::spawn(move || {
+        multiplex_backend_stream(stdout, listener, stdin2, tx2, local_tx);
+    });
 
-    for line in reader.lines().map_while(Result::ok) {
-        let event = match parse_backend_line(&line) {
-            Some(e) => e,
-            None => continue,
-        };
-        if matches!(event, UiEvent::Ready) && !attached {
-            if let Some(process) = child.take() {
-                let _ = tx.send(UiEvent::Status("Подключаем дисплей…".into()));
-                let (mut client, used_host) = connect_vnc(&host, vnc_port, tx)?;
-                let control_addr = format!("{used_host}:{control_port}");
-                let input = client.input();
-                let _ = tx.send(UiEvent::Started {
-                    handle: sandbox::SandboxHandle::from_child(process, control_addr),
-                    input,
-                });
-                attached = true;
-                loop {
-                    match client.next_frame() {
-                        Ok((width, height, rgba)) => {
-                            let _ = tx.send(UiEvent::Frame {
-                                width,
-                                height,
-                                rgba,
-                            });
-                        }
-                        Err(e) => {
-                            let _ = tx.send(UiEvent::Log(format!("Дисплей отключился: {e}")));
-                            break;
+    let mut child = Some(child);
+    let mut attached = false;
+    for event in local_rx {
+        match event {
+            UiEvent::Ready if !attached => {
+                if let Some(process) = child.take() {
+                    let _ = tx.send(UiEvent::Status("Подключаем дисплей…".into()));
+                    let mut client = vnc::VncClient::connect(&format!("127.0.0.1:{local_port}"))?;
+                    let input = client.input();
+                    let _ = tx.send(UiEvent::Started {
+                        handle: sandbox::SandboxHandle::from_child(process, stdin.clone()),
+                        input,
+                    });
+                    attached = true;
+                    loop {
+                        match client.next_frame() {
+                            Ok((width, height, rgba)) => {
+                                let _ = tx.send(UiEvent::Frame {
+                                    width,
+                                    height,
+                                    rgba,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UiEvent::Log(format!("Дисплей отключился: {e}")));
+                                break;
+                            }
                         }
                     }
                 }
             }
-            continue;
+            UiEvent::Exited(_) | UiEvent::Error(_) => break,
+            _ => {}
         }
-        let _ = tx.send(event);
     }
     Ok(())
 }

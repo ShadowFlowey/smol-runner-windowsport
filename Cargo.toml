@@ -7,11 +7,9 @@ license = "MIT"
 
 [features]
 default = ["gui"]
-# GUI dependencies are only needed for the desktop launcher binary. The
-# headless backend that runs inside WSL2 is built with `--no-default-features
-# --features backend`.
-gui = ["dep:gtk4", "dep:libadwaita", "dep:env_logger"]
-backend = []
+gui = ["dep:gtk4", "dep:libadwaita", "dep:env_logger", "dep:ureq", "dep:libc", "dep:flate2", "dep:tar"]
+backend = ["dep:ureq", "dep:flate2", "dep:tar", "dep:libc"]
+rfb-bridge = []
 
 [lib]
 name = "alpine_launcher"
@@ -27,25 +25,30 @@ name = "alpine-launcher-backend"
 path = "src/bin/backend.rs"
 required-features = ["backend"]
 
+# Статичный Linux-хелпер, встраиваемый в Windows-exe (только std).
+[[bin]]
+name = "alpine-launcher-rfb-bridge"
+path = "src/bin/rfb-bridge.rs"
+required-features = ["rfb-bridge"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
 log = "0.4"
 dirs = "6"
-ureq = "2"
+ureq = { version = "2", optional = true }
 
 # Optional, GUI-only dependencies.
 gtk4 = { version = "0.11", features = ["v4_10"], optional = true }
 libadwaita = { version = "0.9", features = ["v1_10"], optional = true }
 env_logger = { version = "0.11", optional = true }
 
-# Everything that talks to Alpine, bubblewrap or the Unix-socket VNC bridge is
-# Linux-only. On Windows the same work happens in WSL2 through the backend.
+# Linux-only dependencies (also used by the Rust backend inside WSL).
 [target.'cfg(unix)'.dependencies]
-flate2 = "1"
-tar = "0.4"
-libc = "0.2"
+libc = { version = "0.2", optional = true }
+flate2 = { version = "1", optional = true }
+tar = { version = "0.4", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

@@ -35,22 +35,23 @@ AppImage — это Linux-исполняемый формат, поэтому н
 ```
  Windows                              WSL2 (Debian/Ubuntu)
  ┌──────────────────────────┐         ┌──────────────────────────────────┐
- │ GTK4/libadwaita GUI      │         │ alpine-launcher-backend         │
+ │ GTK4/libadwaita GUI      │         │ alpine-launcher-backend.sh      │
  │ apps.json, иконки,       │  wsl.exe│  ├ Provisioner (Alpine, apk)     │
  │ копии AppImage           ├────────►│  ├ bwrap --unshare-all           │
- │ RFB-клиент (TCP)         │  JSON   │  ├ Xvfb + x11vnc + twm           │
- │                          │◄────────┤  └ TCP → Unix socket мост       │
- └──────────────────────────┘  VNC    └──────────────────────────────────┘
-        127.0.0.1:<port> (localhost forwarding WSL2)
+ │ RFB-клиент (локальный    │ stdin/  │  ├ Xvfb + x11vnc + twm           │
+ │ TCP внутри процесса)     │ stdout  │  └ rfb-bridge → Unix socket VNC  │
+ └──────────────────────────┘◄────────┴──────────────────────────────────┘
 ```
 
 При первом запуске GUI сам проверяет WSL2, доустанавливает `bubblewrap`/`socat`
-и записывает скрипт в WSL — пользователь видит только прогресс в окне.
-Бэкенд общается с GUI построчно через JSON (stdout → stdin), события
-пробрасываются в те же четыре страницы интерфейса. VNC-трафик идёт по TCP на
-`127.0.0.1`, поэтому специальный VNC-клиент на Windows не нужен. Остановка
-передаётся через отдельный TCP-порт управления — `bwrap` корректно
-завершается внутри WSL, а не просто остаётся «осиротевшим» процессом.
+и записывает в WSL два встроенных файла: bash-бэкенд и крошечный статичный
+`alpine-launcher-rfb-bridge`. Ошибки с WSL-портами больше невозможны: RFB и
+команда останова идут **через stdin/stdout процесса `wsl.exe`** с бинарным
+фреймингом (`0x00 + u32 BE + данные`), JSON-события приходят тем же каналом и
+отличаются по первому байту `{`. В GUI локальный TCP-слушатель на
+`127.0.0.1:<случайный порт>` нужен только как внутренний adapters для
+RFB-клиента — наружу он не выходит. `bwrap` завершается корректно по команде
+`0x01 + "stop"`, переданной тем же каналом.
 
 ## Почему контейнер (bubblewrap), а не ВМ
 
@@ -174,13 +175,9 @@ pacman -S --needed mingw-w64-ucrt-x86_64-gtk4 \
 Никаких команд вручную вводить не нужно: добавление AppImage и запуск —
 обычные кнопки в окне. Rust и musl внутри WSL не требуются.
 
-> Требования: WSL2 (не WSL1), Debian/Ubuntu-дистрибутив и включённый
-> `localhostForwarding`. User namespaces лаунчер включает самостоятельно.
-> `%USERPROFILE%\.wslconfig`:
-> ```ini
-> [wsl2]
-> localhostForwarding=true
-> ```
+> Требования: WSL2 (не WSL1) и Debian/Ubuntu-дистрибутив. `localhostForwarding`
+> и фаервол Windows больше не имеют значения — сетевых портов между Windows и
+> WSL лаунчер не использует. User namespaces лаунчер включает самостоятельно.
 
 ## Использование
 
@@ -262,9 +259,9 @@ alpine-launcher.exe --install-backend
 * **apk не качает пакеты** — проверьте DNS и `/etc/apk/repositories` в rootfs.
 * **на Windows «бэкенд не найден»** — перезапустите лаунчер (настройка
   повторится) или выполните `alpine-launcher.exe --install-backend`.
-* **VNC не подключается** — лаунчер сначала пробует IP виртуальной сети WSL2
-  (`ip addr` внутри WSL), а затем `127.0.0.1`. Если не помогает, проверьте
-  фаервол Windows и `localhostForwarding=true` в `%USERPROFILE%\.wslconfig`.
+* **VNC не подключается** — в логе должно быть `VNC-мост запущен через
+  stdin/stdout (без TCP/localhost)`. Если мост не стартовал, проверьте, что
+  `~/.local/bin/alpine-launcher-rfb-bridge` есть в WSL и исполняемый.
 * **не открывается выбор файла** — на Windows используется нативный Win32
   диалог (`comdlg32.dll`), а не GTK FileDialog; в бандле обязательны
   `share/glib-2.0/schemas/gschemas.compiled` (скрипт собирает его через wine).
@@ -279,7 +276,7 @@ src/
   config.rs     — пути, константы, IPC-порт
   provision.rs  — Alpine, apk, распаковка AppImage (Linux/WSL)
   sandbox.rs    — bwrap + монтирования, управление процессом (Linux/WSL)
-  vnc.rs        — минимальный RFB-клиент (Unix-сокет или TCP)
+  vnc.rs        — минимальный RFB-клиент (Unix-сокет или локальный TCP)
   wsl.rs        — wsl.exe, авто-установка бэкенда, порты, env (Windows)
   protocol.rs   — JSON-протокол GUI ↔ бэкенд
   updater.rs    — проверка GitHub releases, скачивание и установка
@@ -287,8 +284,9 @@ src/
   backend.rs    — альтернативный Rust-бэкенд Linux (для CLI/разработки)
   event.rs      — сообщения из потоков в главный цикл GTK
 assets/
-  backend.sh          — встроенный bash-бэкенд для WSL2 (без Rust и musl)
-  update-windows.ps1  — встроенный помощник установки обновления
+  backend.sh                  — встроенный bash-бэкенд для WSL2 (без Rust)
+  alpine-launcher-rfb-bridge  — статичный musl-хелпер (RFB через stdin/stdout)
+  update-windows.ps1          — встроенный помощник установки обновления
 scripts/
   cross-build-linux.sh — сборка Windows-exe целиком на Linux (без MSYS2)
   build-windows.ps1    — альтернативная сборка на Windows через MSYS2

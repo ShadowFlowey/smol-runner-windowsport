@@ -15,6 +15,8 @@ use crate::event::UiEvent;
 /// The headless backend is a bash script, so no Rust/cargo is needed inside
 /// WSL. It is compiled into the Windows executable and installed on first run.
 pub const BACKEND_SCRIPT: &str = include_str!("../assets/backend.sh");
+/// Статичный Linux-хелпер, передающий RFB через stdin/stdout wsl.exe.
+pub const RFB_BRIDGE: &[u8] = include_bytes!("../assets/alpine-launcher-rfb-bridge");
 
 /// The WSL launcher executable.
 fn wsl() -> Command {
@@ -99,7 +101,7 @@ where
         command.arg(arg.as_ref());
     }
     command
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -215,6 +217,8 @@ pub fn bootstrap(tx: &Sender<UiEvent>) -> Result<()> {
     status("Устанавливаем встроенный бэкенд лаунчера…");
     let path = script_path()?;
     write_to_wsl(&path, BACKEND_SCRIPT.as_bytes())?;
+    let bridge = format!("{}/alpine-launcher-rfb-bridge", home()? + "/.local/bin");
+    write_to_wsl(&bridge, RFB_BRIDGE)?;
     let verify = wsl()
         .args(["-e", "sh", "-c", "test -x \"$1\"", "sh", &path])
         .status()?;
