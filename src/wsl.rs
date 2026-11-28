@@ -3,7 +3,7 @@
 use anyhow::{bail, Context, Result};
 use std::env;
 use std::ffi::OsStr;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -17,6 +17,8 @@ use crate::event::UiEvent;
 pub const BACKEND_SCRIPT: &str = include_str!("../assets/backend.sh");
 /// Статичный Linux-хелпер, передающий RFB через stdin/stdout wsl.exe.
 pub const RFB_BRIDGE: &[u8] = include_bytes!("../assets/alpine-launcher-rfb-bridge");
+const GLIBC_VERSION: &str = "2.44";
+const GLIBC_TAG: &str = "2.44-amd64-r1";
 
 /// The WSL launcher executable.
 fn wsl() -> Command {
@@ -151,6 +153,63 @@ fn write_to_wsl(path: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn download_asset(url: &str) -> Result<Vec<u8>> {
+    let response = ureq::get(url)
+        .set("User-Agent", "Alpine-Launcher")
+        .call()
+        .with_context(|| format!("загрузка {url}"))?;
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take(128 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("чтение {url}"))?;
+    if bytes.is_empty() || bytes.len() >= 128 * 1024 * 1024 {
+        bail!("некорректный размер файла {url}");
+    }
+    Ok(bytes)
+}
+
+/// WSL may have working access to Alpine mirrors but broken DNS for GitHub.
+/// Fetch the signed runtime packages on Windows, then transfer them over the
+/// existing wsl.exe stdin channel; apk still verifies their signatures in WSL.
+fn stage_glibc_packages(tx: &Sender<UiEvent>) -> Result<()> {
+    let home = home()?;
+    let cache = format!("{home}/.cache/alpine-launcher/glibc-{GLIBC_VERSION}");
+    let rootfs_loader = format!(
+        "{home}/.local/share/alpine-launcher/alpine-rootfs/usr/glibc-compat/lib/ld-linux-x86-64.so.2"
+    );
+    let mut probe = wsl();
+    probe.args(["-e", "sh", "-c", "test -x \"$1\" || { test -s \"$2/alpine-packaging-rsa.pub\" && test -s \"$2/glibc-2.44.apk\" && test -s \"$2/glibc-bin-2.44.apk\"; }", "sh", &rootfs_loader, &cache]);
+    if probe.status().context("проверка glibc в WSL2")?.success() {
+        return Ok(());
+    }
+
+    let _ = tx.send(UiEvent::Status(
+        "Скачиваем glibc для WSL2 через Windows…".into(),
+    ));
+    let files = [
+        (
+            "alpine-packaging-rsa.pub",
+            "https://raw.githubusercontent.com/dalet-oss/alpine-glibc/master/alpine-packaging-rsa.pub".to_string(),
+        ),
+        (
+            "glibc-2.44.apk",
+            format!("https://github.com/dalet-oss/alpine-glibc/releases/download/{GLIBC_TAG}/glibc-{GLIBC_VERSION}.apk"),
+        ),
+        (
+            "glibc-bin-2.44.apk",
+            format!("https://github.com/dalet-oss/alpine-glibc/releases/download/{GLIBC_TAG}/glibc-bin-{GLIBC_VERSION}.apk"),
+        ),
+    ];
+    for (name, url) in files {
+        let bytes = download_asset(&url)?;
+        write_to_wsl(&format!("{cache}/{name}"), &bytes)
+            .with_context(|| format!("передача {name} в WSL2"))?;
+    }
+    Ok(())
+}
+
 /// Automatic first-run setup. Safe to call repeatedly (it is a no-op when
 /// everything is already installed). Reports progress through `tx`.
 pub fn bootstrap(tx: &Sender<UiEvent>) -> Result<()> {
@@ -172,6 +231,8 @@ pub fn bootstrap(tx: &Sender<UiEvent>) -> Result<()> {
         let _ = tx.send(UiEvent::WslMissing);
         return Ok(());
     }
+
+    stage_glibc_packages(tx)?;
 
     status("Проверяем зависимости WSL2…");
     let deps = wsl()

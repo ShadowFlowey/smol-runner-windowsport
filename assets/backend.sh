@@ -5,7 +5,8 @@
 set -uo pipefail
 
 CDN="https://dl-cdn.alpinelinux.org/alpine/latest-stable"
-PACKAGES="gcompat xvfb x11vnc socat twm bash ttf-freefont"
+PACKAGES="gcompat xvfb x11vnc socat twm bash dbus ttf-freefont"
+RUNTIME_PACKAGES="dbus harfbuzz alsa-lib e2fsprogs-libs libstdc++ libgcc"
 GLIBC_VERSION="2.44"
 GLIBC_TAG="2.44-amd64-r1"
 
@@ -30,18 +31,35 @@ install_glibc() {
     [ -x "$rootfs/usr/glibc-compat/lib/ld-linux-x86-64.so.2" ] && return 0
 
     emit status "Устанавливаем glibc для современных AppImage…"
+    local cache="$HOME/.cache/alpine-launcher/glibc-$GLIBC_VERSION"
+    [ -s "$cache/alpine-packaging-rsa.pub" ] && [ -s "$cache/glibc-$GLIBC_VERSION.apk" ] \
+        && [ -s "$cache/glibc-bin-$GLIBC_VERSION.apk" ] \
+        || fail "пакеты glibc не переданы в WSL; перезапустите лаунчер с доступом к интернету"
+    mkdir -p "$rootfs/etc/apk/keys"
+    cp "$cache/alpine-packaging-rsa.pub" "$rootfs/etc/apk/keys/alpine-packaging-rsa.pub"
+    bwrap --bind "$rootfs" / --proc /proc --dev /dev --tmpfs /tmp \
+        --dir /tmp/glibc-packages \
+        --ro-bind "$cache" /tmp/glibc-packages \
+        --ro-bind-try /etc/resolv.conf /etc/resolv.conf \
+        --setenv PATH /usr/sbin:/usr/bin:/sbin:/bin --setenv HOME /root \
+        /bin/sh -c "set -e; apk add --no-cache --force-overwrite \
+          /tmp/glibc-packages/glibc-$GLIBC_VERSION.apk \
+          /tmp/glibc-packages/glibc-bin-$GLIBC_VERSION.apk >/dev/null; \
+          test -x /usr/glibc-compat/lib/ld-linux-x86-64.so.2" \
+        || fail "не удалось установить glibc для AppImage"
+    rm -rf "$cache"
+}
+
+ensure_runtime_packages() {
+    local rootfs="$1"
+    [ -f "$rootfs/.alpine-launcher-runtime-ready" ] && return 0
+    emit status "Устанавливаем D-Bus и библиотеки AppImage…"
     bwrap --bind "$rootfs" / --proc /proc --dev /dev --tmpfs /tmp \
         --ro-bind-try /etc/resolv.conf /etc/resolv.conf \
         --setenv PATH /usr/sbin:/usr/bin:/sbin:/bin --setenv HOME /root \
-        /bin/sh -c "set -e; \
-          apk add --no-cache curl >/dev/null; \
-          curl -fsSL --retry 3 https://raw.githubusercontent.com/dalet-oss/alpine-glibc/master/alpine-packaging-rsa.pub -o /etc/apk/keys/alpine-packaging-rsa.pub; \
-          curl -fsSL --retry 3 https://github.com/dalet-oss/alpine-glibc/releases/download/$GLIBC_TAG/glibc-$GLIBC_VERSION.apk -o /tmp/glibc.apk; \
-          curl -fsSL --retry 3 https://github.com/dalet-oss/alpine-glibc/releases/download/$GLIBC_TAG/glibc-bin-$GLIBC_VERSION.apk -o /tmp/glibc-bin.apk; \
-          apk add --no-cache --force-overwrite /tmp/glibc.apk /tmp/glibc-bin.apk >/dev/null; \
-          rm -f /tmp/glibc.apk /tmp/glibc-bin.apk; \
-          test -x /usr/glibc-compat/lib/ld-linux-x86-64.so.2" \
-        || fail "не удалось установить glibc для AppImage"
+        /bin/sh -c "apk add --no-cache $RUNTIME_PACKAGES >/dev/null" \
+        || fail "не удалось установить D-Bus и библиотеки AppImage"
+    printf 'runtime packages installed\n' > "$rootfs/.alpine-launcher-runtime-ready"
 }
 
 write_launch_script() {
@@ -50,8 +68,11 @@ write_launch_script() {
 #!/bin/sh
 mkdir -p /run/vnc /tmp /tmp/.X11-unix
 chmod 1777 /tmp /tmp/.X11-unix
+mkdir -p /run/user/1000
+chmod 700 /run/user/1000
 rm -f /run/vnc/vnc.sock
-unset WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP
+unset WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR
+export XDG_RUNTIME_DIR=/run/user/1000
 Xvfb :99 -screen 0 1280x800x24 -nolisten tcp &
 sleep 1
 twm --display :99 >/dev/null 2>&1 &
@@ -60,7 +81,7 @@ socat 'UNIX-LISTEN:/run/vnc/vnc.sock,reuseaddr,fork' TCP:127.0.0.1:5900 >/dev/nu
 cd /opt/app/squashfs-root || exit 1
 export APPDIR=/opt/app/squashfs-root
 export APPIMAGE=/opt/app/appimage
-exec "$@"
+exec dbus-run-session -- "$@"
 LAUNCH
     chmod 755 "$rootfs/launch.sh"
 }
@@ -69,6 +90,7 @@ provision() {
     local install_dir="$1"
     local rootfs="$install_dir/alpine-rootfs"
     if [ -f "$rootfs/.alpine-launcher-ready" ] && [ -x "$rootfs/bin/busybox" ]; then
+        ensure_runtime_packages "$rootfs" || return 1
         install_glibc "$rootfs" || return 1
         write_launch_script "$rootfs"
         emit status "Alpine rootfs is already installed"
@@ -105,12 +127,13 @@ provision() {
         /bin/sh -c "set -e; apk add --no-cache $PACKAGES >/dev/null" \
         || fail "apk install failed (are user namespaces enabled?)"
 
+    ensure_runtime_packages "$rootfs" || return 1
     install_glibc "$rootfs" || return 1
 
     write_launch_script "$rootfs"
     printf 'provisioned by Alpine Launcher\n' > "$rootfs/.alpine-launcher-ready"
     emit status "Alpine готов"
-    emit log "gcompat + Xvfb + x11vnc + socat + twm installed"
+    emit log "glibc + D-Bus + Xvfb + x11vnc + socat + twm installed"
 }
 
 prepare_app() {

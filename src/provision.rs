@@ -18,9 +18,12 @@ const LAUNCH_SCRIPT: &str = r#"#!/bin/sh
 # mounted into this namespace, so the guest cannot see or control the host UI.
 mkdir -p /run/vnc /tmp /tmp/.X11-unix
 chmod 1777 /tmp /tmp/.X11-unix
+mkdir -p /run/user/1000
+chmod 700 /run/user/1000
 rm -f /run/vnc/vnc.sock
 # Do not let the host's Wayland session leak into the guest.
-unset WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP
+unset WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR
+export XDG_RUNTIME_DIR=/run/user/1000
 Xvfb :99 -screen 0 1280x800x24 -nolisten tcp &
 sleep 1
 twm --display :99 >/dev/null 2>&1 &
@@ -31,7 +34,7 @@ socat 'UNIX-LISTEN:/run/vnc/vnc.sock,reuseaddr,fork' TCP:127.0.0.1:5900 >/dev/nu
 cd /opt/app/squashfs-root || exit 1
 export APPDIR=/opt/app/squashfs-root
 export APPIMAGE=/opt/app/appimage
-exec "$@"
+exec dbus-run-session -- "$@"
 "#;
 
 pub struct Provisioner {
@@ -63,6 +66,7 @@ impl Provisioner {
     pub fn ensure(&self) -> Result<()> {
         if self.is_ready() {
             self.status("Alpine rootfs is already installed");
+            self.install_runtime_packages()?;
             self.install_glibc()?;
             // Keep the in-guest script in sync with this version of the app.
             self.write_launch_script()?;
@@ -89,6 +93,7 @@ impl Provisioner {
         self.status("Installing gcompat and display tools (apk)…");
         self.configure_repositories()?;
         self.install_packages()?;
+        self.install_runtime_packages()?;
         self.install_glibc()?;
 
         self.write_launch_script()?;
@@ -154,6 +159,47 @@ test -x /usr/glibc-compat/lib/ld-linux-x86-64.so.2
         if !status.success() {
             bail!("could not install signed glibc runtime (status {status})");
         }
+        Ok(())
+    }
+
+    fn install_runtime_packages(&self) -> Result<()> {
+        let marker = self.rootfs.join(".alpine-launcher-runtime-ready");
+        if marker.exists() {
+            return Ok(());
+        }
+        self.status("Installing D-Bus and AppImage runtime libraries…");
+        let root = self.rootfs.to_string_lossy().to_string();
+        let script = "set -e; apk add --no-cache dbus harfbuzz alsa-lib e2fsprogs-libs libstdc++ libgcc >/dev/null";
+        let status = Command::new("bwrap")
+            .args([
+                "--bind",
+                &root,
+                "/",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+                "--ro-bind-try",
+                "/etc/resolv.conf",
+                "/etc/resolv.conf",
+                "--setenv",
+                "PATH",
+                "/usr/sbin:/usr/bin:/sbin:/bin",
+                "--setenv",
+                "HOME",
+                "/root",
+                "/bin/sh",
+                "-c",
+                script,
+            ])
+            .status()
+            .context("installing AppImage runtime packages")?;
+        if !status.success() {
+            bail!("could not install AppImage runtime packages (status {status})");
+        }
+        fs::write(marker, "runtime packages installed\n")?;
         Ok(())
     }
 

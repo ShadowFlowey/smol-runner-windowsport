@@ -1685,14 +1685,16 @@ fn run_sandbox(install_dir: &Path, entry: &AppEntry, tx: &Sender<UiEvent>) -> an
             UiEvent::Ready if !attached => {
                 if let Some(process) = child.take() {
                     let _ = tx.send(UiEvent::Status("Подключаем дисплей…".into()));
-                    let mut client = match vnc::VncClient::connect(&format!("127.0.0.1:{local_port}")) {
-                        Ok(client) => client,
-                        Err(error) => {
-                            let mut handle = sandbox::SandboxHandle::from_child(process, stdin.clone());
-                            handle.stop();
-                            return Err(error);
-                        }
-                    };
+                    let mut client =
+                        match vnc::VncClient::connect(&format!("127.0.0.1:{local_port}")) {
+                            Ok(client) => client,
+                            Err(error) => {
+                                let mut handle =
+                                    sandbox::SandboxHandle::from_child(process, stdin.clone());
+                                handle.stop();
+                                return Err(error);
+                            }
+                        };
                     let input = client.input();
                     let _ = tx.send(UiEvent::Started {
                         handle: sandbox::SandboxHandle::from_child(process, stdin.clone()),
