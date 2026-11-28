@@ -107,8 +107,20 @@ fn check_inner() -> Result<Option<Release>> {
     if let Some(tag) = response.header("ETag") {
         *ETAG.lock().unwrap() = Some(tag.to_string());
     }
-    let body = response.into_string().context("чтение ответа GitHub")?;
-    let json: serde_json::Value = serde_json::from_str(&body).context("разбор ответа GitHub")?;
+    let body = match response.into_string() {
+        Ok(body) => body,
+        Err(e) => {
+            backoff(Duration::from_secs(300));
+            return Err(e).context("чтение ответа GitHub");
+        }
+    };
+    let json: serde_json::Value = match serde_json::from_str(&body) {
+        Ok(json) => json,
+        Err(e) => {
+            backoff(Duration::from_secs(300));
+            return Err(e).context("разбор ответа GitHub");
+        }
+    };
     let tag = json["tag_name"].as_str().unwrap_or_default().to_string();
     if tag.is_empty() || !is_newer(&tag, env!("CARGO_PKG_VERSION")) {
         return Ok(None);

@@ -89,16 +89,25 @@ impl VncClient {
     /// from WSL2. The guest needs a moment to start Xvfb/socat, so retry.
     pub fn connect(target: &str) -> Result<Self> {
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let mut last_error: String;
         loop {
-            match connect_stream(target) {
-                Ok(s) => return Self::handshake(s),
+            // TCP-релей может принять соединение раньше, чем гость создаст
+            // Unix-сокет — тогда socat сразу закроет его. Повторяем весь
+            // handshake, а не только подключение.
+            let attempt = connect_stream(target).and_then(|stream| {
+                Self::handshake(stream)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+            });
+            match attempt {
+                Ok(client) => return Ok(client),
                 Err(e) => {
+                    last_error = e.to_string();
                     if std::time::Instant::now() >= deadline {
                         return Err(anyhow!(
-                            "VNC endpoint at {target} never became available: {e}"
+                            "VNC endpoint at {target} never became available: {last_error}"
                         ));
                     }
-                    std::thread::sleep(Duration::from_millis(200));
+                    std::thread::sleep(Duration::from_millis(300));
                 }
             }
         }

@@ -184,6 +184,18 @@ run_session() {
 
     socat "TCP-LISTEN:$control_port,bind=0.0.0.0,fork,reuseaddr" "OPEN:$ctrl,append,creat" >/dev/null 2>&1 &
 
+    # Диагностика: видно, создал ли гость сокет внутри песочницы.
+    (
+        for _ in $(seq 1 300); do
+            if [ -S "$bridge/vnc.sock" ]; then
+                emit log "VNC-сокет гостя готов"
+                exit 0
+            fi
+            sleep 0.2
+        done
+        emit log "ВНИМАНИЕ: гость не создал VNC-сокет за 60 секунд"
+    ) &
+
     emit log "VNC-релей слушает tcp/$vnc_port, управление tcp/$control_port"
     emit_event ready
 
