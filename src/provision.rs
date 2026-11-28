@@ -1,0 +1,280 @@
+//! Provisioning of the Alpine Linux rootfs and preparation of AppImages.
+
+use anyhow::{bail, Context, Result};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::Sender;
+
+use crate::apps::{self, AppEntry};
+use crate::config;
+use crate::event::UiEvent;
+
+/// Everything needed to run a graphical AppImage inside the sandbox.
+const LAUNCH_SCRIPT: &str = r#"#!/bin/sh
+# Set up a *private* display. Nothing from the host X/Wayland session is
+# mounted into this namespace, so the guest cannot see or control the host UI.
+mkdir -p /run/vnc /tmp /tmp/.X11-unix
+rm -f /run/vnc/vnc.sock
+# Do not let the host's Wayland session leak into the guest.
+unset WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP
+Xvfb :99 -screen 0 1280x800x24 -nolisten tcp &
+sleep 1
+twm --display :99 >/dev/null 2>&1 &
+x11vnc -display :99 -rfbport 5900 -forever -nopw -quiet -noxdamage >/dev/null 2>&1 &
+# The VNC port lives inside an isolated network namespace. A host-side Unix
+# socket directory is bind-mounted at /run/vnc and socat bridges the two.
+socat 'UNIX-LISTEN:/run/vnc/vnc.sock,reuseaddr,fork' TCP:127.0.0.1:5900 >/dev/null 2>&1 &
+cd /opt/app/squashfs-root || exit 1
+export APPDIR=/opt/app/squashfs-root
+export APPIMAGE=/opt/app/appimage
+exec "$@"
+"#;
+
+pub struct Provisioner {
+    pub rootfs: PathBuf,
+    tx: Sender<UiEvent>,
+}
+
+impl Provisioner {
+    pub fn new(rootfs: PathBuf, tx: Sender<UiEvent>) -> Self {
+        Self { rootfs, tx }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.rootfs.join(config::READY_MARKER).exists()
+            && self.rootfs.join("bin").join("busybox").exists()
+    }
+
+    fn status(&self, msg: impl Into<String>) {
+        let _ = self.tx.send(UiEvent::Status(msg.into()));
+    }
+
+    fn log(&self, msg: impl Into<String>) {
+        let _ = self.tx.send(UiEvent::Log(msg.into()));
+    }
+
+    /// Download the minirootfs, unpack it, install the guest packages and write
+    /// the in-sandbox launch script. Safe to call repeatedly (it is a no-op
+    /// once the ready marker exists).
+    pub fn ensure(&self) -> Result<()> {
+        if self.is_ready() {
+            self.status("Alpine rootfs is already installed");
+            // Keep the in-guest script in sync with this version of the app.
+            self.write_launch_script()?;
+            return Ok(());
+        }
+
+        fs::create_dir_all(&self.rootfs)
+            .with_context(|| format!("creating {}", self.rootfs.display()))?;
+
+        let url = config::minirootfs_url();
+        self.status("Downloading Alpine minirootfs…");
+        self.log(format!("GET {url}"));
+        let archive = self
+            .rootfs
+            .parent()
+            .unwrap_or(&self.rootfs)
+            .join("alpine-minirootfs.tar.gz");
+        self.download(&url, &archive)?;
+
+        self.status("Unpacking Alpine rootfs…");
+        self.extract(&archive, &self.rootfs)?;
+        fs::remove_file(&archive).ok();
+
+        self.status("Installing gcompat and display tools (apk)…");
+        self.configure_repositories()?;
+        self.install_packages()?;
+
+        self.write_launch_script()?;
+
+        fs::write(
+            self.rootfs.join(config::READY_MARKER),
+            format!("provisioned by {}\n", config::APP_NAME),
+        )?;
+        self.status("Alpine is ready");
+        self.log("gcompat + Xvfb + x11vnc + socat + twm installed".to_string());
+        Ok(())
+    }
+
+    fn download(&self, url: &str, dest: &Path) -> Result<()> {
+        let response = ureq::get(url)
+            .call()
+            .with_context(|| format!("downloading {url}"))?;
+        let total: f64 = response
+            .header("Content-Length")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let mut reader = response.into_reader();
+        let mut file = File::create(dest)?;
+        let mut buf = [0u8; 128 * 1024];
+        let mut read: usize = 0;
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])?;
+            read += n;
+            if total > 0.0 {
+                let _ = self.tx.send(UiEvent::Progress(read as f64 / total));
+            }
+        }
+        if read == 0 {
+            bail!("downloaded file is empty");
+        }
+        Ok(())
+    }
+
+    fn extract(&self, archive: &Path, dest: &Path) -> Result<()> {
+        let gz = flate2::read::GzDecoder::new(File::open(archive)?);
+        let mut tar = tar::Archive::new(gz);
+        tar.unpack(dest).context("unpacking Alpine minirootfs")?;
+        Ok(())
+    }
+
+    /// Make sure both `main` and `community` are enabled (x11vnc/openbox live
+    /// in community). Plain HTTP is fine because apk verifies package
+    /// signatures itself and it removes the need for CA certificates at this
+    /// early stage.
+    fn configure_repositories(&self) -> Result<()> {
+        let apk_dir = self.rootfs.join("etc").join("apk");
+        fs::create_dir_all(&apk_dir)?;
+        fs::write(
+            apk_dir.join("repositories"),
+            "http://dl-cdn.alpinelinux.org/alpine/latest-stable/main\n\
+             http://dl-cdn.alpinelinux.org/alpine/latest-stable/community\n",
+        )?;
+        Ok(())
+    }
+
+    /// Run `apk add` inside a writable bwrap sandbox. Network is intentionally
+    /// shared *only* for this one provisioning step; the real app sandbox later
+    /// uses `--unshare-all`.
+    fn install_packages(&self) -> Result<()> {
+        let root = self.rootfs.to_string_lossy().to_string();
+        let pkgs = config::PACKAGES.join(" ");
+        let shell_cmd = format!("set -e; apk add --no-cache {pkgs} >/dev/null");
+
+        let status = Command::new("bwrap")
+            .args([
+                "--bind",
+                &root,
+                "/",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+                "--ro-bind-try",
+                "/etc/resolv.conf",
+                "/etc/resolv.conf",
+                "--setenv",
+                "PATH",
+                "/usr/sbin:/usr/bin:/sbin:/bin",
+                "--setenv",
+                "HOME",
+                "/root",
+                "/bin/sh",
+                "-c",
+                &shell_cmd,
+            ])
+            .status()
+            .context("running bwrap for apk (are user namespaces enabled?)")?;
+
+        if !status.success() {
+            bail!("apk install failed with status {status}");
+        }
+        Ok(())
+    }
+
+    fn write_launch_script(&self) -> Result<()> {
+        let path = self.rootfs.join("launch.sh");
+        fs::write(&path, LAUNCH_SCRIPT)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    }
+}
+
+/// Распаковать AppImage в постоянную папку приложения (если ещё не распакован)
+/// и определить исполняемый файл. Возвращает `(путь в госте, относительный путь)`.
+pub fn prepare_app(
+    install_dir: &Path,
+    entry: &AppEntry,
+    tx: &Sender<UiEvent>,
+) -> Result<(String, String)> {
+    let dir = apps::app_dir(install_dir, &entry.id);
+    let image = apps::appimage_path(install_dir, entry);
+    let squash = dir.join("squashfs-root");
+
+    let mut rel = entry.exec_rel.clone();
+    if !squash.is_dir() {
+        let _ = tx.send(UiEvent::Status("Распаковываем AppImage…".into()));
+        if squash.exists() {
+            fs::remove_dir_all(&squash)?;
+        }
+        let status = Command::new(&image)
+            .arg("--appimage-extract")
+            .current_dir(&dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        match status {
+            Ok(s) if s.success() && squash.is_dir() => {}
+            other => {
+                let detail = match other {
+                    Ok(s) => format!("exit status {s}"),
+                    Err(e) => e.to_string(),
+                };
+                bail!("не удалось распаковать AppImage ({detail})");
+            }
+        }
+    }
+
+    if rel.is_none() {
+        rel = Some(find_entrypoint(&squash).unwrap_or_else(|| "AppRun".to_string()));
+    }
+    let rel = rel.unwrap();
+    Ok((format!("/opt/app/squashfs-root/{rel}"), rel))
+}
+
+/// Сначала AppRun, затем `Exec=` из .desktop-файла внутри squashfs-root.
+pub fn find_entrypoint(squash_root: &Path) -> Option<String> {
+    if squash_root.join("AppRun").is_file() {
+        return Some("AppRun".to_string());
+    }
+
+    let mut desktop = None;
+    if let Ok(entries) = fs::read_dir(squash_root) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("desktop") {
+                desktop = Some(p);
+                break;
+            }
+        }
+    }
+    if let Some(path) = desktop {
+        if let Ok(text) = fs::read_to_string(path) {
+            for line in text.lines() {
+                if let Some(value) = line.strip_prefix("Exec=") {
+                    let bin = value
+                        .trim()
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .trim_matches('"')
+                        .trim_start_matches("./")
+                        .to_string();
+                    if !bin.is_empty() {
+                        return Some(bin);
+                    }
+                }
+            }
+        }
+    }
+    None
+}

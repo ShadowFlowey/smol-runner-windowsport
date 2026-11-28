@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+# Headless backend used by the Windows GUI inside WSL2.
+# This script is embedded into the Windows executable and installed
+# automatically on first launch. Protocol: one JSON event per stdout line.
+set -uo pipefail
+
+CDN="http://dl-cdn.alpinelinux.org/alpine/latest-stable"
+PACKAGES="gcompat xvfb x11vnc socat twm bash ttf-freefont"
+
+json_escape() {
+    local s="$1"
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\t'/\\t}
+    s=${s//$'\r'/\\r}
+    s=${s//$'\n'/\\n}
+    printf '%s' "$s"
+}
+
+emit() { printf '{"event":"%s","text":"%s"}\n' "$1" "$(json_escape "$2")"; }
+emit_progress() { printf '{"event":"progress","value":%s}\n' "$1"; }
+emit_event() { printf '{"event":"%s"}\n' "$1"; }
+fail() { emit error "$1"; exit 1; }
+
+write_launch_script() {
+    local rootfs="$1"
+    cat > "$rootfs/launch.sh" <<'LAUNCH'
+#!/bin/sh
+mkdir -p /run/vnc /tmp /tmp/.X11-unix
+rm -f /run/vnc/vnc.sock
+unset WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP
+Xvfb :99 -screen 0 1280x800x24 -nolisten tcp &
+sleep 1
+twm --display :99 >/dev/null 2>&1 &
+x11vnc -display :99 -rfbport 5900 -forever -nopw -quiet -noxdamage >/dev/null 2>&1 &
+socat 'UNIX-LISTEN:/run/vnc/vnc.sock,reuseaddr,fork' TCP:127.0.0.1:5900 >/dev/null 2>&1 &
+cd /opt/app/squashfs-root || exit 1
+export APPDIR=/opt/app/squashfs-root
+export APPIMAGE=/opt/app/appimage
+exec "$@"
+LAUNCH
+    chmod 755 "$rootfs/launch.sh"
+}
+
+provision() {
+    local install_dir="$1"
+    local rootfs="$install_dir/alpine-rootfs"
+    if [ -f "$rootfs/.alpine-launcher-ready" ] && [ -x "$rootfs/bin/busybox" ]; then
+        write_launch_script "$rootfs"
+        emit status "Alpine rootfs is already installed"
+        return 0
+    fi
+
+    mkdir -p "$rootfs" || fail "cannot create $rootfs"
+    emit status "Определяем версию Alpine…"
+    local index version archive url
+    index=$(curl -fsSL --max-time 30 "$CDN/releases/x86_64/" 2>/dev/null || true)
+    version=$(printf '%s' "$index" | grep -o 'alpine-minirootfs-[0-9][0-9.]*-x86_64\.tar\.gz' \
+        | sed -e 's/^alpine-minirootfs-//' -e 's/-x86_64\.tar\.gz$//' | sort -V | tail -n1)
+    [ -n "$version" ] || version=3.20.3
+    url="$CDN/releases/x86_64/alpine-minirootfs-$version-x86_64.tar.gz"
+    archive="$install_dir/alpine-minirootfs.tar.gz"
+
+    emit status "Загружаем Alpine minirootfs…"
+    emit log "GET $url"
+    emit_progress 0
+    curl -fsSL --retry 3 --max-time 600 "$url" -o "$archive" || fail "не удалось скачать Alpine"
+    emit_progress 1
+
+    emit status "Распаковываем Alpine…"
+    tar -xzf "$archive" -C "$rootfs" || fail "не удалось распаковать Alpine"
+    rm -f "$archive"
+
+    mkdir -p "$rootfs/etc/apk"
+    printf '%s\n' "$CDN/main" "$CDN/community" > "$rootfs/etc/apk/repositories"
+
+    emit status "Устанавливаем gcompat и X-сервер (apk)…"
+    bwrap --bind "$rootfs" / --proc /proc --dev /dev --tmpfs /tmp \
+        --ro-bind-try /etc/resolv.conf /etc/resolv.conf \
+        --setenv PATH /usr/sbin:/usr/bin:/sbin:/bin --setenv HOME /root \
+        /bin/sh -c "set -e; apk add --no-cache $PACKAGES >/dev/null" \
+        || fail "apk install failed (are user namespaces enabled?)"
+
+    write_launch_script "$rootfs"
+    printf 'provisioned by Alpine Launcher\n' > "$rootfs/.alpine-launcher-ready"
+    emit status "Alpine готов"
+    emit log "gcompat + Xvfb + x11vnc + socat + twm installed"
+}
+
+prepare_app() {
+    local install_dir="$1" id="$2" source="$3"
+    local appdir="$install_dir/apps/$id"
+    mkdir -p "$appdir/data" || fail "cannot create $appdir"
+    local stamp target squash exec_file
+    target="$appdir/appimage"
+    squash="$appdir/squashfs-root"
+    exec_file="$appdir/.exec-rel"
+    stamp="$(stat -c '%s:%Y' "$source" 2>/dev/null || echo unknown)"
+
+    if [ ! -f "$target" ] || [ "$(cat "$appdir/.stamp" 2>/dev/null || true)" != "$stamp" ]; then
+        emit status "Копируем AppImage в WSL…"
+        cp "$source" "$target" || fail "не удалось скопировать AppImage"
+        chmod 755 "$target"
+        printf '%s' "$stamp" > "$appdir/.stamp"
+        rm -rf "$squash"
+        rm -f "$exec_file"
+    fi
+
+    if [ ! -d "$squash" ]; then
+        emit status "Распаковываем AppImage…"
+        rm -rf "$squash"
+        (cd "$appdir" && ./appimage --appimage-extract >/dev/null 2>&1) \
+            || fail "не удалось распаковать AppImage"
+    fi
+
+    local rel
+    rel=$(cat "$exec_file" 2>/dev/null || true)
+    if [ -z "$rel" ]; then
+        if [ -f "$squash/AppRun" ]; then
+            rel="AppRun"
+        else
+            local desktop ExecLine
+            desktop=$(find "$squash" -maxdepth 1 -name '*.desktop' -print -quit 2>/dev/null || true)
+            if [ -n "$desktop" ]; then
+                ExecLine=$(grep -m1 '^Exec=' "$desktop" 2>/dev/null || true)
+                rel=$(printf '%s' "$ExecLine" | sed -e 's/^Exec=//' -e 's/^"//' \
+                    -e 's/ .*//' -e 's/"$//' -e 's#^\./##')
+            fi
+        fi
+        [ -n "$rel" ] || rel="AppRun"
+        printf '%s' "$rel" > "$exec_file"
+    fi
+    printf '/opt/app/squashfs-root/%s' "$rel" > "$appdir/.guest-path"
+}
+
+run_session() {
+    local install_dir="$1" id="$2" source="$3" vnc_port="$5" control_port="$6"
+    shift 6
+
+    provision "$install_dir" || return 1
+    local rootfs="$install_dir/alpine-rootfs"
+    local appdir="$install_dir/apps/$id"
+    prepare_app "$install_dir" "$id" "$source" || return 1
+    local guest_exec
+    guest_exec=$(cat "$appdir/.guest-path")
+
+    local bridge
+    bridge=$(mktemp -d "${TMPDIR:-/tmp}/alpine-launcher-XXXXXXXX") || return 1
+    local log="$bridge/app.log"
+    local ctrl="$bridge/control"
+    : > "$log"
+    : > "$ctrl"
+
+    local bwrap_args=(
+        --unshare-all --die-with-parent --new-session
+        --bind "$rootfs" /
+        --proc /proc --dev /dev --tmpfs /tmp
+        --bind "$bridge" /run/vnc
+        --bind "$appdir" /opt/app
+        --bind "$appdir/data" /home/user
+        --hostname alpine-sandbox
+        --setenv PATH /usr/sbin:/usr/bin:/sbin:/bin
+        --setenv HOME /home/user
+        --setenv USER user
+        --setenv APPIMAGE /opt/app/appimage
+        --setenv APPDIR /opt/app/squashfs-root
+        --setenv DISPLAY :99
+        --unsetenv WAYLAND_DISPLAY
+        --unsetenv XDG_SESSION_TYPE
+        --unsetenv XDG_CURRENT_DESKTOP
+        --setenv QT_QPA_PLATFORM xcb
+        /launch.sh "$guest_exec"
+    )
+
+    bwrap "${bwrap_args[@]}" "$@" > "$log" 2>&1 &
+    local bpid=$!
+    ( tail -f -n 0 "$log" 2>/dev/null | while IFS= read -r line; do emit log "$line"; done ) &
+    local tail_pid=$!
+
+    # Listen immediately. socat retries UNIX-CONNECT per accepted connection,
+    # so the guest socket may appear later without delaying the TCP listener.
+    socat "TCP-LISTEN:$vnc_port,bind=0.0.0.0,fork,reuseaddr" \
+          "UNIX-CONNECT:$bridge/vnc.sock" >/dev/null 2>&1 &
+
+    socat "TCP-LISTEN:$control_port,bind=0.0.0.0,fork,reuseaddr" "OPEN:$ctrl,append,creat" >/dev/null 2>&1 &
+
+    emit log "VNC-релей слушает tcp/$vnc_port, управление tcp/$control_port"
+    emit_event ready
+
+    local stopped=0
+    while kill -0 "$bpid" 2>/dev/null; do
+        if grep -q 'stop' "$ctrl" 2>/dev/null; then stopped=1; break; fi
+        sleep 0.2
+    done
+
+    if [ "$stopped" -eq 1 ]; then
+        kill -TERM "-$bpid" 2>/dev/null || true
+        kill -KILL "-$bpid" 2>/dev/null || true
+        kill -KILL "$bpid" 2>/dev/null || true
+    fi
+    wait "$bpid" 2>/dev/null
+    local code=$?
+    [ "$stopped" -eq 1 ] && code=-1
+    kill "$tail_pid" 2>/dev/null || true
+    rm -rf "$bridge"
+    printf '{"event":"exited","code":%s}\n' "$code"
+}
+
+command_name="${1:-}"
+case "$command_name" in
+    provision)
+        provision "${2:?usage: provision <install-dir>}"
+        ;;
+    run)
+        [ "$#" -ge 7 ] || fail "usage: run <dir> <id> <appimage> <exec-rel> <vnc-port> <control-port> [args...]"
+        shift
+        run_session "$@"
+        ;;
+    stop)
+        ( exec 4<>"/dev/tcp/127.0.0.1/${2:?usage: stop <port>}" && printf 'stop\n' >&4 ) 2>/dev/null || true
+        ;;
+    *)
+        fail "unknown backend command: $command_name"
+        ;;
+esac

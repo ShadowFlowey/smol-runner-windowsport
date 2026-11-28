@@ -1,0 +1,6 @@
+/target
+/.msys2-sysroot
+/run
+/dist
+*.AppImage
+*.log
