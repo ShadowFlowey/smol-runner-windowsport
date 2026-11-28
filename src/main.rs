@@ -9,6 +9,9 @@ use alpine_launcher::provision;
 #[cfg(unix)]
 use alpine_launcher::provision::Provisioner;
 use alpine_launcher::sandbox;
+use alpine_launcher::settings::{self, Settings};
+#[cfg(windows)]
+use alpine_launcher::updater;
 use alpine_launcher::vnc;
 #[cfg(windows)]
 use alpine_launcher::wsl;
@@ -38,6 +41,10 @@ struct State {
     new_icon: Option<PathBuf>,
     sandbox: Option<sandbox::SandboxHandle>,
     input: Option<vnc::VncInput>,
+    settings: Settings,
+    /// Чтобы диалог обновления не появлялся повторно в этой сессии.
+    #[allow(dead_code)]
+    update_offered: bool,
 }
 
 struct Widgets {
@@ -61,6 +68,10 @@ struct Widgets {
     log: gtk::TextBuffer,
     picture: gtk::Picture,
     log_revealer: gtk::Revealer,
+    #[allow(dead_code)]
+    settings_switch: adw::SwitchRow,
+    #[allow(dead_code)]
+    settings_version: adw::ActionRow,
 }
 
 fn main() {
@@ -344,6 +355,7 @@ fn build_ui(app: &adw::Application, tx: Sender<UiEvent>, rx: Rc<RefCell<mpsc::Re
         .default_height(780)
         .build();
 
+    let settings = settings::load(&install_dir);
     let state = Rc::new(RefCell::new(State {
         apps: apps::load(&install_dir),
         install_dir,
@@ -352,6 +364,8 @@ fn build_ui(app: &adw::Application, tx: Sender<UiEvent>, rx: Rc<RefCell<mpsc::Re
         new_icon: None,
         sandbox: None,
         input: None,
+        settings,
+        update_offered: false,
     }));
 
     // ── Страница 1: мои приложения ─────────────────────────────────────
@@ -609,6 +623,65 @@ fn build_ui(app: &adw::Application, tx: Sender<UiEvent>, rx: Rc<RefCell<mpsc::Re
     app_box.append(&log_revealer);
     app_box.append(&bottom);
 
+    // ── Страница 5: настройки ──────────────────────────────────────────
+    let settings_switch = adw::SwitchRow::builder()
+        .title("Проверять обновления")
+        .subtitle(&format!("Каждые {} секунд", settings::UPDATE_INTERVAL_SECS))
+        .active(state.borrow().settings.auto_update)
+        .build();
+    let settings_version = adw::ActionRow::builder()
+        .title("Текущая версия")
+        .subtitle(env!("CARGO_PKG_VERSION"))
+        .build();
+    let settings_group = adw::PreferencesGroup::builder().title("Обновления").build();
+    settings_group.add(&settings_switch);
+    settings_group.add(&settings_version);
+    #[cfg(windows)]
+    {
+        let check_now = adw::ActionRow::builder()
+            .title("Проверить сейчас")
+            .subtitle("Запросить последний релиз с GitHub")
+            .activatable(true)
+            .build();
+        let tx2 = tx.clone();
+        check_now.connect_activated(move |_| updater::check_async(tx2.clone()));
+        settings_group.add(&check_now);
+    }
+    let settings_hint = gtk::Label::builder()
+        .label("Обновление устанавливается автоматически: архив скачивается из последнего релиза, а лаунчер перезапускается сам.")
+        .css_classes(vec!["dim-label", "caption"])
+        .halign(gtk::Align::Start)
+        .wrap(true)
+        .build();
+    let settings_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(16)
+        .margin_start(24)
+        .margin_end(24)
+        .margin_top(10)
+        .margin_bottom(24)
+        .build();
+    settings_box.append(&settings_group);
+    settings_box.append(&settings_hint);
+    let settings_clamp = adw::Clamp::builder()
+        .child(&settings_box)
+        .maximum_size(620)
+        .build();
+    let settings_page = gtk::ScrolledWindow::builder()
+        .child(&settings_clamp)
+        .vexpand(true)
+        .build();
+    {
+        let st = state.clone();
+        settings_switch.connect_active_notify(move |row| {
+            let mut state = st.borrow_mut();
+            state.settings.auto_update = row.is_active();
+            if let Err(e) = settings::save(&state.install_dir, &state.settings) {
+                log::warn!("не удалось сохранить настройки: {e}");
+            }
+        });
+    }
+
     // ── Стек и шапка ───────────────────────────────────────────────────
     let stack = gtk::Stack::builder()
         .transition_type(gtk::StackTransitionType::SlideLeftRight)
@@ -618,6 +691,7 @@ fn build_ui(app: &adw::Application, tx: Sender<UiEvent>, rx: Rc<RefCell<mpsc::Re
     stack.add_named(&edit_page, Some("edit"));
     stack.add_named(&progress_page, Some("progress"));
     stack.add_named(&app_box, Some("app"));
+    stack.add_named(&settings_page, Some("settings"));
     stack.set_visible_child_name("apps");
 
     let title = gtk::Label::builder()
@@ -627,8 +701,11 @@ fn build_ui(app: &adw::Application, tx: Sender<UiEvent>, rx: Rc<RefCell<mpsc::Re
     let back = gtk::Button::from_icon_name("go-previous-symbolic");
     back.set_tooltip_text(Some("Назад"));
     back.set_visible(false);
+    let settings_button = gtk::Button::from_icon_name("settings-symbolic");
+    settings_button.set_tooltip_text(Some("Настройки"));
     let header = adw::HeaderBar::builder().title_widget(&title).build();
     header.pack_start(&back);
+    header.pack_end(&settings_button);
     let toolbar = adw::ToolbarView::builder().content(&stack).build();
     toolbar.add_top_bar(&header);
     window.set_content(Some(&toolbar));
@@ -655,6 +732,8 @@ fn build_ui(app: &adw::Application, tx: Sender<UiEvent>, rx: Rc<RefCell<mpsc::Re
         log,
         picture,
         log_revealer,
+        settings_switch,
+        settings_version,
     });
     render_apps(&w);
 
@@ -670,6 +749,18 @@ fn build_ui(app: &adw::Application, tx: Sender<UiEvent>, rx: Rc<RefCell<mpsc::Re
             Err(e) => {
                 let _ = tx.send(UiEvent::Error(format!("{e:#}")));
             }
+        });
+    }
+
+    // Автопроверка релизов раз в 10 секунд; выключается в настройках.
+    #[cfg(windows)]
+    {
+        let w_timer = w.clone();
+        glib::timeout_add_seconds_local(settings::UPDATE_INTERVAL_SECS as u32, move || {
+            if w_timer.state.borrow().settings.auto_update {
+                updater::check_async(w_timer.tx.clone());
+            }
+            glib::ControlFlow::Continue
         });
     }
 
@@ -761,6 +852,10 @@ fn build_ui(app: &adw::Application, tx: Sender<UiEvent>, rx: Rc<RefCell<mpsc::Re
     // ── Кнопки ─────────────────────────────────────────────────────────
     let ww = w.clone();
     add_button.connect_clicked(move |_| open_new(&ww));
+    let ww = w.clone();
+    settings_button.connect_clicked(move |_| {
+        show_page(&ww, "settings", "Настройки", true);
+    });
 
     let window_edit = window.clone();
     let ww = w.clone();
@@ -1175,6 +1270,109 @@ fn handle_event(w: &Rc<Widgets>, ev: UiEvent) {
         }
         #[cfg(not(windows))]
         UiEvent::WslMissing => {}
+        #[cfg(windows)]
+        UiEvent::UpdateAvailable {
+            version,
+            notes,
+            url,
+        } => {
+            if w.state.borrow().update_offered {
+                return;
+            }
+            w.state.borrow_mut().update_offered = true;
+            w.settings_version.set_subtitle(&format!(
+                "{} → {}",
+                env!("CARGO_PKG_VERSION"),
+                version
+            ));
+            let body = if notes.trim().is_empty() {
+                format!("Версия {version} готова к установке.")
+            } else {
+                notes.chars().take(400).collect()
+            };
+            let dialog = adw::AlertDialog::builder()
+                .heading(format!("Доступно обновление {version}"))
+                .body(&body)
+                .build();
+            dialog.add_responses(&[
+                ("later", "Позже"),
+                ("open", "Страница релиза"),
+                ("download", "Скачать и установить"),
+            ]);
+            dialog.set_default_response(Some("download"));
+            let ww = w.clone();
+            dialog.choose(
+                Some(&w.window),
+                gio::Cancellable::NONE,
+                move |response| match response.as_str() {
+                    "download" => {
+                        let tx = ww.tx.clone();
+                        let tag = version.clone();
+                        thread::spawn(move || {
+                            let dir = match updater::install_root() {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    let _ = tx.send(UiEvent::Error(format!("{e:#}")));
+                                    return;
+                                }
+                            };
+                            let updates = dir.join("updates");
+                            if let Err(e) = std::fs::create_dir_all(&updates) {
+                                let _ = tx.send(UiEvent::Error(format!("{e:#}")));
+                                return;
+                            }
+                            let zip = updates.join(format!("alpine-launcher-{tag}.zip"));
+                            match updater::download(&url, &zip, &tx) {
+                                Ok(()) => {
+                                    let _ = tx.send(UiEvent::UpdateReady { zip });
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(UiEvent::Error(format!(
+                                        "Не удалось скачать обновление: {e}"
+                                    )));
+                                }
+                            }
+                        });
+                    }
+                    "open" => {
+                        let _ = gio::AppInfo::launch_default_for_uri(
+                            "https://github.com/ShadowFlowey/smol-runner-windowsport/releases/",
+                            gio::AppLaunchContext::NONE,
+                        );
+                    }
+                    _ => {}
+                },
+            );
+        }
+        #[cfg(windows)]
+        UiEvent::UpdateReady { zip } => {
+            let dialog = adw::AlertDialog::builder()
+                .heading("Обновление скачано")
+                .body("Лаунчер перезапустится и установит новую версию автоматически.")
+                .build();
+            dialog.add_responses(&[
+                ("cancel", "Отмена"),
+                ("restart", "Обновить и перезапустить"),
+            ]);
+            dialog.set_default_response(Some("restart"));
+            let ww = w.clone();
+            dialog.choose(Some(&w.window), gio::Cancellable::NONE, move |response| {
+                if response != "restart" {
+                    return;
+                }
+                if let Err(e) = updater::install(&zip, &ww.tx) {
+                    append_log(&ww.log, &format!("Ошибка обновления: {e}"));
+                    return;
+                }
+                if let Some(app) = ww.window.application() {
+                    app.quit();
+                }
+            });
+        }
+        #[cfg(not(windows))]
+        UiEvent::UpdateAvailable { .. } => {}
+        #[cfg(not(windows))]
+        UiEvent::UpdateReady { .. } => {}
         UiEvent::Bootstrapped => show_page(w, "apps", "Мои приложения", false),
         UiEvent::Status(s) => {
             w.progress_status.set_label(&s);

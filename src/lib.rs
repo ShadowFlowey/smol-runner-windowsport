@@ -5,6 +5,8 @@ pub mod config;
 pub mod event;
 pub mod protocol;
 pub mod sandbox;
+pub mod settings;
+pub mod updater;
 pub mod vnc;
 
 #[cfg(all(unix, feature = "backend"))]

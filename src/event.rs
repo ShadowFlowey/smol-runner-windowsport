@@ -7,6 +7,14 @@ pub enum UiEvent {
     Bootstrapped,
     /// WSL2 не найден — GUI предлагает установить его кнопкой.
     WslMissing,
+    /// Найден новый релиз на GitHub.
+    UpdateAvailable {
+        version: String,
+        notes: String,
+        url: String,
+    },
+    /// Архив обновления скачан, можно перезапускаться.
+    UpdateReady { zip: std::path::PathBuf },
     /// Human readable status line.
     Status(String),
     /// Value in 0.0 ..= 1.0, or -1.0 for an indeterminate activity.
