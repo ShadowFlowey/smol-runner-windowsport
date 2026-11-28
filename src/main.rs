@@ -1544,52 +1544,15 @@ fn run_sandbox(install_dir: &Path, entry: &AppEntry, tx: &Sender<UiEvent>) -> an
 }
 
 /// Разбирает смешанный поток stdout бэкенда: JSON-события ({...}\n) и
-/// бинарные RFB-кадры (0x00 + u32 BE + данные). RFB уходит в локальный TCP,
-/// а ввод из него — обратно в stdin процесса wsl.exe.
+/// бинарные RFB-кадры (0x00 + u32 BE + данные). Работает независимо от того,
+/// подключился ли уже локальный RFB-клиент — иначе получался deadlock.
 #[cfg(windows)]
-fn multiplex_backend_stream(
+fn pump_backend_stdout(
     mut stdout: impl Read,
-    listener: TcpListener,
-    stdin: Arc<std::sync::Mutex<std::process::ChildStdin>>,
+    rfb_tx: Sender<Vec<u8>>,
     gui_tx: Sender<UiEvent>,
     local_tx: Sender<UiEvent>,
 ) {
-    use std::io::Write;
-    use std::sync::Arc;
-
-    let (tcp, _) = match listener.accept() {
-        Ok(pair) => pair,
-        Err(_) => return,
-    };
-    let tcp_write = match tcp.try_clone() {
-        Ok(stream) => Arc::new(std::sync::Mutex::new(stream)),
-        Err(_) => return,
-    };
-    let mut tcp_read = match tcp.try_clone() {
-        Ok(stream) => stream,
-        Err(_) => return,
-    };
-    let stdin_read = stdin.clone();
-    thread::spawn(move || {
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            match tcp_read.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let mut input = stdin_read.lock().unwrap();
-                    let sent = input
-                        .write_all(&[0])
-                        .and_then(|_| input.write_all(&(n as u32).to_be_bytes()))
-                        .and_then(|_| input.write_all(&buf[..n]))
-                        .and_then(|_| input.flush());
-                    if sent.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
     let mut tag = [0u8; 1];
     loop {
         if stdout.read_exact(&mut tag).is_err() {
@@ -1628,15 +1591,57 @@ fn multiplex_backend_stream(
                 if stdout.read_exact(&mut payload).is_err() {
                     break;
                 }
-                if let Ok(mut writer) = tcp_write.lock() {
-                    if writer.write_all(&payload).is_err() {
-                        break;
-                    }
-                    let _ = writer.flush();
-                }
+                let _ = rfb_tx.send(payload);
             }
             _ => {}
         }
+    }
+}
+
+/// Принимает локальное подключение RFB-клиента и мостит его с каналом кадров
+/// и stdin процесса wsl.exe.
+#[cfg(windows)]
+fn bridge_local_tcp(
+    listener: TcpListener,
+    rfb_rx: mpsc::Receiver<Vec<u8>>,
+    stdin: Arc<std::sync::Mutex<std::process::ChildStdin>>,
+) {
+    use std::io::Write;
+
+    let (tcp, _) = match listener.accept() {
+        Ok(pair) => pair,
+        Err(_) => return,
+    };
+    let mut writer = match tcp.try_clone() {
+        Ok(stream) => stream,
+        Err(_) => return,
+    };
+    let mut reader = tcp;
+    let stdin_read = stdin.clone();
+    thread::spawn(move || {
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut input = stdin_read.lock().unwrap();
+                    let sent = input
+                        .write_all(&[0])
+                        .and_then(|_| input.write_all(&(n as u32).to_be_bytes()))
+                        .and_then(|_| input.write_all(&buf[..n]))
+                        .and_then(|_| input.flush());
+                    if sent.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    for payload in rfb_rx {
+        if writer.write_all(&payload).is_err() {
+            break;
+        }
+        let _ = writer.flush();
     }
 }
 
@@ -1678,11 +1683,12 @@ fn run_sandbox(install_dir: &Path, entry: &AppEntry, tx: &Sender<UiEvent>) -> an
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let local_port = listener.local_addr()?.port();
     let (local_tx, local_rx) = mpsc::channel::<UiEvent>();
+    let (rfb_tx, rfb_rx) = mpsc::channel::<Vec<u8>>();
     let tx2 = tx.clone();
-    let stdin2 = stdin.clone();
-    thread::spawn(move || {
-        multiplex_backend_stream(stdout, listener, stdin2, tx2, local_tx);
-    });
+    let ready_tx = local_tx.clone();
+    thread::spawn(move || pump_backend_stdout(stdout, rfb_tx, tx2, ready_tx));
+    let stdin_tcp = stdin.clone();
+    thread::spawn(move || bridge_local_tcp(listener, rfb_rx, stdin_tcp));
 
     let mut child = Some(child);
     let mut attached = false;

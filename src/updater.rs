@@ -23,6 +23,7 @@ const UPDATE_SCRIPT: &str = include_str!("../assets/update-windows.ps1");
 static ETAG: Mutex<Option<String>> = Mutex::new(None);
 static BACKOFF: Mutex<Option<Instant>> = Mutex::new(None);
 static CHECKING: AtomicBool = AtomicBool::new(false);
+static ERROR_LOG: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 
 #[derive(Debug, Clone)]
 pub struct Release {
@@ -225,7 +226,18 @@ pub fn check_async(tx: Sender<UiEvent>, skip_version: Option<String>) {
         }
         Ok(None) => {}
         Err(e) => {
-            let _ = tx.send(UiEvent::Log(format!("Проверка обновлений: {e}")));
+            let text = format!("Проверка обновлений: {e}");
+            let now = Instant::now();
+            let mut guard = ERROR_LOG.lock().unwrap();
+            let fresh = guard
+                .as_ref()
+                .map(|(old, at)| old != &text || now.duration_since(*at) > Duration::from_secs(300))
+                .unwrap_or(true);
+            if fresh {
+                *guard = Some((text.clone(), now));
+                drop(guard);
+                let _ = tx.send(UiEvent::Log(text));
+            }
         }
     });
 }
