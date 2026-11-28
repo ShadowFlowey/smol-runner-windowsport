@@ -197,6 +197,19 @@ run_session() {
     ) &
 
     emit log "VNC-релей слушает tcp/$vnc_port, управление tcp/$control_port"
+    local listener_ok=0
+    for _ in $(seq 1 30); do
+        if ( exec 6<>"/dev/tcp/127.0.0.1/$vnc_port" ) 2>/dev/null; then
+            listener_ok=1
+            break
+        fi
+        sleep 0.1
+    done
+    if [ "$listener_ok" -eq 1 ]; then
+        emit log "VNC TCP listener подтверждён внутри WSL"
+    else
+        emit log "ОШИБКА: VNC TCP listener не поднялся в WSL"
+    fi
     emit_event ready
 
     local stopped=0

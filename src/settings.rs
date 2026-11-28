@@ -12,11 +12,17 @@ pub const UPDATE_INTERVAL_SECS: u64 = 10;
 #[serde(default)]
 pub struct Settings {
     pub auto_update: bool,
+    /// Версия, которую пользователь уже установил или пропустил: больше не
+    /// предлагаем её повторно (полезно, если релиз распакован вручную).
+    pub skipped_version: Option<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { auto_update: true }
+        Self {
+            auto_update: true,
+            skipped_version: None,
+        }
     }
 }
 

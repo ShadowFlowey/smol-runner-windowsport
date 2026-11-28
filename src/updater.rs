@@ -67,16 +67,16 @@ fn backoff(duration: Duration) {
 
 /// Проверяет последний релиз. Возвращает `None`, если обновления нет,
 /// проверка уже идёт или API временно недоступен.
-pub fn check() -> Result<Option<Release>> {
+pub fn check(skip_version: Option<&str>) -> Result<Option<Release>> {
     if CHECKING.swap(true, Ordering::SeqCst) {
         return Ok(None);
     }
-    let result = check_inner();
+    let result = check_inner(skip_version);
     CHECKING.store(false, Ordering::SeqCst);
     result
 }
 
-fn check_inner() -> Result<Option<Release>> {
+fn check_inner(skip_version: Option<&str>) -> Result<Option<Release>> {
     if let Some(until) = *BACKOFF.lock().unwrap() {
         if Instant::now() < until {
             return Ok(None);
@@ -123,6 +123,9 @@ fn check_inner() -> Result<Option<Release>> {
     };
     let tag = json["tag_name"].as_str().unwrap_or_default().to_string();
     if tag.is_empty() || !is_newer(&tag, env!("CARGO_PKG_VERSION")) {
+        return Ok(None);
+    }
+    if skip_version.is_some_and(|v| v == tag) {
         return Ok(None);
     }
 
@@ -211,8 +214,8 @@ pub fn install(zip: &Path, tx: &Sender<UiEvent>) -> Result<()> {
 }
 
 /// Проверка по таймеру в фоновом потоке.
-pub fn check_async(tx: Sender<UiEvent>) {
-    std::thread::spawn(move || match check() {
+pub fn check_async(tx: Sender<UiEvent>, skip_version: Option<String>) {
+    std::thread::spawn(move || match check(skip_version.as_deref()) {
         Ok(Some(release)) => {
             let _ = tx.send(UiEvent::UpdateAvailable {
                 version: release.version,

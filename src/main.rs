@@ -644,7 +644,11 @@ fn build_ui(app: &adw::Application, tx: Sender<UiEvent>, rx: Rc<RefCell<mpsc::Re
             .activatable(true)
             .build();
         let tx2 = tx.clone();
-        check_now.connect_activated(move |_| updater::check_async(tx2.clone()));
+        let st = state.clone();
+        check_now.connect_activated(move |_| {
+            let skip = st.borrow().settings.skipped_version.clone();
+            updater::check_async(tx2.clone(), skip);
+        });
         settings_group.add(&check_now);
     }
     let settings_hint = gtk::Label::builder()
@@ -757,8 +761,15 @@ fn build_ui(app: &adw::Application, tx: Sender<UiEvent>, rx: Rc<RefCell<mpsc::Re
     {
         let w_timer = w.clone();
         glib::timeout_add_seconds_local(settings::UPDATE_INTERVAL_SECS as u32, move || {
-            if w_timer.state.borrow().settings.auto_update {
-                updater::check_async(w_timer.tx.clone());
+            let (enabled, skip) = {
+                let state = w_timer.state.borrow();
+                (
+                    state.settings.auto_update,
+                    state.settings.skipped_version.clone(),
+                )
+            };
+            if enabled {
+                updater::check_async(w_timer.tx.clone(), skip);
             }
             glib::ControlFlow::Continue
         });
@@ -1324,6 +1335,11 @@ fn handle_event(w: &Rc<Widgets>, ev: UiEvent) {
                             let zip = updates.join(format!("alpine-launcher-{tag}.zip"));
                             match updater::download(&url, &zip, &tx) {
                                 Ok(()) => {
+                                    // После установки не предлагаем ту же версию снова,
+                                    // даже если inside-версия бинарника не совпадает с тегом.
+                                    let mut saved = settings::load(&dir);
+                                    saved.skipped_version = Some(tag.clone());
+                                    let _ = settings::save(&dir, &saved);
                                     let _ = tx.send(UiEvent::UpdateReady { zip });
                                 }
                                 Err(e) => {
@@ -1339,6 +1355,13 @@ fn handle_event(w: &Rc<Widgets>, ev: UiEvent) {
                             "https://github.com/ShadowFlowey/smol-runner-windowsport/releases/",
                             gio::AppLaunchContext::NONE,
                         );
+                    }
+                    "later" => {
+                        let mut state = ww.state.borrow_mut();
+                        state.settings.skipped_version = Some(version.clone());
+                        if let Err(e) = settings::save(&state.install_dir, &state.settings) {
+                            log::warn!("не удалось сохранить настройки: {e}");
+                        }
                     }
                     _ => {}
                 },
