@@ -17,9 +17,10 @@ json_escape() {
     printf '%s' "$s"
 }
 
-emit() { printf '{"event":"%s","text":"%s"}\n' "$1" "$(json_escape "$2")"; }
-emit_progress() { printf '{"event":"progress","value":%s}\n' "$1"; }
-emit_event() { printf '{"event":"%s"}\n' "$1"; }
+# Keep JSON events separate from the binary RFB stream on stdout.
+emit() { printf '{"event":"%s","text":"%s"}\n' "$1" "$(json_escape "$2")" >&2; }
+emit_progress() { printf '{"event":"progress","value":%s}\n' "$1" >&2; }
+emit_event() { printf '{"event":"%s"}\n' "$1" >&2; }
 fail() { emit error "$1"; exit 1; }
 
 write_launch_script() {
@@ -202,7 +203,7 @@ run_session() {
     kill "$tail_pid" 2>/dev/null || true
     kill "$bridge_pid" 2>/dev/null || true
     rm -rf "$bridge"
-    printf '{"event":"exited","code":%s}\n' "$code"
+    printf '{"event":"exited","code":%s}\n' "$code" >&2
 }
 
 command_name="${1:-}"

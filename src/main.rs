@@ -1543,58 +1543,33 @@ fn run_sandbox(install_dir: &Path, entry: &AppEntry, tx: &Sender<UiEvent>) -> an
     Ok(())
 }
 
-/// Разбирает смешанный поток stdout бэкенда: JSON-события ({...}\n) и
-/// бинарные RFB-кадры (0x00 + u32 BE + данные). Работает независимо от того,
-/// подключился ли уже локальный RFB-клиент — иначе получался deadlock.
+/// Читает stdout бэкенда, содержащий только бинарные RFB-кадры
+/// (0x00 + u32 BE + данные). JSON-события идут отдельно через stderr.
 #[cfg(windows)]
-fn pump_backend_stdout(
-    mut stdout: impl Read,
-    rfb_tx: Sender<Vec<u8>>,
-    gui_tx: Sender<UiEvent>,
-    local_tx: Sender<UiEvent>,
-) {
+fn pump_backend_stdout(mut stdout: impl Read, rfb_tx: Sender<Vec<u8>>) {
     let mut tag = [0u8; 1];
     loop {
         if stdout.read_exact(&mut tag).is_err() {
             break;
         }
-        match tag[0] {
-            b'{' => {
-                let mut line = vec![tag[0]];
-                let mut byte = [0u8; 1];
-                loop {
-                    if stdout.read_exact(&mut byte).is_err() {
-                        return;
-                    }
-                    if byte[0] == b'\n' {
-                        break;
-                    }
-                    line.push(byte[0]);
-                    if line.len() > 128 * 1024 {
-                        break;
-                    }
-                }
-                if let Some(event) = parse_backend_line(&String::from_utf8_lossy(&line)) {
-                    if let Some(local) = duplicate_event(&event) {
-                        let _ = local_tx.send(local);
-                    }
-                    let _ = gui_tx.send(event);
-                }
-            }
-            0 => {
-                let mut len = [0u8; 4];
-                if stdout.read_exact(&mut len).is_err() {
-                    break;
-                }
-                let size = u32::from_be_bytes(len) as usize;
-                let mut payload = vec![0u8; size];
-                if stdout.read_exact(&mut payload).is_err() {
-                    break;
-                }
-                let _ = rfb_tx.send(payload);
-            }
-            _ => {}
+        if tag[0] != 0 {
+            log::warn!("unknown byte in RFB bridge stream: {}", tag[0]);
+            break;
         }
+        let mut len = [0u8; 4];
+        if stdout.read_exact(&mut len).is_err() {
+            break;
+        }
+        let size = u32::from_be_bytes(len) as usize;
+        if size == 0 || size > 16 * 1024 * 1024 {
+            log::warn!("invalid RFB bridge frame size: {size}");
+            break;
+        }
+        let mut payload = vec![0u8; size];
+        if stdout.read_exact(&mut payload).is_err() {
+            break;
+        }
+        let _ = rfb_tx.send(payload);
     }
 }
 
@@ -1671,22 +1646,35 @@ fn run_sandbox(install_dir: &Path, entry: &AppEntry, tx: &Sender<UiEvent>) -> an
 
     let mut child = wsl::spawn_backend(&args)?;
     let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
+    let (local_tx, local_rx) = mpsc::channel::<UiEvent>();
     if let Some(stderr) = child.stderr.take() {
         let tx2 = tx.clone();
+        let local_tx2 = local_tx.clone();
         thread::spawn(move || {
+            let mut terminal_event_seen = false;
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                let _ = tx2.send(UiEvent::Log(format!("[wsl] {line}")));
+                if let Some(event) = parse_backend_line(&line) {
+                    if let Some(local) = duplicate_event(&event) {
+                        let _ = local_tx2.send(local);
+                    }
+                    terminal_event_seen |= matches!(event, UiEvent::Exited(_) | UiEvent::Error(_));
+                    let _ = tx2.send(event);
+                } else {
+                    let _ = tx2.send(UiEvent::Log(format!("[wsl] {line}")));
+                }
+            }
+            if !terminal_event_seen {
+                let message = "WSL-бэкенд завершился без итогового события".to_string();
+                let _ = local_tx2.send(UiEvent::Error(message.clone()));
+                let _ = tx2.send(UiEvent::Error(message));
             }
         });
     }
     let stdout = child.stdout.take().unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let local_port = listener.local_addr()?.port();
-    let (local_tx, local_rx) = mpsc::channel::<UiEvent>();
     let (rfb_tx, rfb_rx) = mpsc::channel::<Vec<u8>>();
-    let tx2 = tx.clone();
-    let ready_tx = local_tx.clone();
-    thread::spawn(move || pump_backend_stdout(stdout, rfb_tx, tx2, ready_tx));
+    thread::spawn(move || pump_backend_stdout(stdout, rfb_tx));
     let stdin_tcp = stdin.clone();
     thread::spawn(move || bridge_local_tcp(listener, rfb_rx, stdin_tcp));
 
@@ -1697,7 +1685,14 @@ fn run_sandbox(install_dir: &Path, entry: &AppEntry, tx: &Sender<UiEvent>) -> an
             UiEvent::Ready if !attached => {
                 if let Some(process) = child.take() {
                     let _ = tx.send(UiEvent::Status("Подключаем дисплей…".into()));
-                    let mut client = vnc::VncClient::connect(&format!("127.0.0.1:{local_port}"))?;
+                    let mut client = match vnc::VncClient::connect(&format!("127.0.0.1:{local_port}")) {
+                        Ok(client) => client,
+                        Err(error) => {
+                            let mut handle = sandbox::SandboxHandle::from_child(process, stdin.clone());
+                            handle.stop();
+                            return Err(error);
+                        }
+                    };
                     let input = client.input();
                     let _ = tx.send(UiEvent::Started {
                         handle: sandbox::SandboxHandle::from_child(process, stdin.clone()),
