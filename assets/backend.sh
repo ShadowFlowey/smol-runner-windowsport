@@ -83,11 +83,54 @@ chmod 700 /run/user/1000
 rm -f /run/vnc/vnc.sock
 unset WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR
 export XDG_RUNTIME_DIR=/run/user/1000
-Xvfb :99 -screen 0 1280x800x24 -nolisten tcp &
-sleep 1
+Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
+xvfb_pid=$!
+i=0
+until [ -S /tmp/.X11-unix/X99 ]; do
+    if ! kill -0 "$xvfb_pid" 2>/dev/null; then
+        cat /tmp/xvfb.log >&2
+        echo "Xvfb exited before creating its display socket" >&2
+        exit 1
+    fi
+    i=$((i + 1))
+    if [ "$i" -ge 100 ]; then
+        cat /tmp/xvfb.log >&2
+        echo "timed out waiting for Xvfb display socket" >&2
+        exit 1
+    fi
+    sleep 0.1
+done
 twm --display :99 >/dev/null 2>&1 &
-x11vnc -display :99 -rfbport 5900 -forever -nopw -quiet -noxdamage >/dev/null 2>&1 &
-socat 'UNIX-LISTEN:/run/vnc/vnc.sock,reuseaddr,fork' TCP:127.0.0.1:5900 >/dev/null 2>&1 &
+x11vnc -display :99 -rfbport 5900 -forever -nopw -quiet -noxdamage &
+vnc_pid=$!
+i=0
+until socat -T1 -u OPEN:/dev/null TCP:127.0.0.1:5900 >/dev/null 2>&1; do
+    if ! kill -0 "$vnc_pid" 2>/dev/null; then
+        echo "x11vnc exited before opening TCP port 5900" >&2
+        exit 1
+    fi
+    i=$((i + 1))
+    if [ "$i" -ge 100 ]; then
+        echo "timed out waiting for x11vnc on TCP port 5900" >&2
+        exit 1
+    fi
+    sleep 0.1
+done
+socat 'UNIX-LISTEN:/run/vnc/vnc.sock,reuseaddr,fork' TCP:127.0.0.1:5900 &
+socat_pid=$!
+i=0
+until [ -S /run/vnc/vnc.sock ]; do
+    if ! kill -0 "$socat_pid" 2>/dev/null; then
+        echo "socat exited before creating the VNC socket" >&2
+        exit 1
+    fi
+    i=$((i + 1))
+    if [ "$i" -ge 100 ]; then
+        echo "timed out waiting for VNC Unix socket" >&2
+        exit 1
+    fi
+    sleep 0.1
+done
 cd /opt/app/squashfs-root || exit 1
 export APPDIR=/opt/app/squashfs-root
 export APPIMAGE=/opt/app/appimage
