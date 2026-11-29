@@ -284,7 +284,9 @@ run_session() {
     # Никаких TCP-портов: RFB идёт через stdin/stdout процесса wsl.exe.
     local bridge_bin
     bridge_bin="$(dirname "$0")/alpine-launcher-rfb-bridge"
-    "$bridge_bin" "$bridge/vnc.sock" "$ctrl" &
+    # Bash normally redirects stdin of background jobs from /dev/null. The
+    # bridge must keep the wsl.exe pipe because Windows sends RFB input there.
+    "$bridge_bin" "$bridge/vnc.sock" "$ctrl" <&0 &
     local bridge_pid=$!
     emit log "VNC-мост запущен через stdin/stdout (без TCP/localhost)"
     emit_event ready
