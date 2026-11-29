@@ -24,6 +24,12 @@ rm -f /run/vnc/vnc.sock
 # Do not let the host's Wayland session leak into the guest.
 unset WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR
 export XDG_RUNTIME_DIR=/run/user/1000
+export LIBGL_ALWAYS_SOFTWARE=1
+export GALLIUM_DRIVER=llvmpipe
+export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
+export GDK_BACKEND=x11
+export SDL_VIDEODRIVER=x11
+export WINIT_X11_SCALE_FACTOR=1
 Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
 xvfb_pid=$!
 i=0
@@ -208,13 +214,13 @@ test -x /usr/glibc-compat/lib/ld-linux-x86-64.so.2
     }
 
     fn install_runtime_packages(&self) -> Result<()> {
-        let marker = self.rootfs.join(".alpine-launcher-runtime-ready");
+        let marker = self.rootfs.join(".alpine-launcher-runtime-v2-ready");
         if marker.exists() {
             return Ok(());
         }
-        self.status("Installing D-Bus and AppImage runtime libraries…");
+        self.status("Installing D-Bus, AppImage libraries, and software OpenGL…");
         let root = self.rootfs.to_string_lossy().to_string();
-        let script = "set -e; apk add --no-cache dbus harfbuzz alsa-lib e2fsprogs-libs libstdc++ libgcc >/dev/null";
+        let script = "set -e; apk add --no-cache dbus harfbuzz fribidi alsa-lib e2fsprogs-libs libstdc++ libgcc mesa-dri-gallium mesa-egl mesa-gl >/dev/null";
         let status = Command::new("bwrap")
             .args([
                 "--bind",

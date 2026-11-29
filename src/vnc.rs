@@ -55,6 +55,8 @@ fn read_u32<R: Read>(r: &mut R) -> Result<u32> {
 #[derive(Clone)]
 pub struct VncInput {
     writer: Arc<Mutex<VncStream>>,
+    width: u32,
+    height: u32,
 }
 
 impl VncInput {
@@ -64,6 +66,33 @@ impl VncInput {
         w.write_all(&x.to_be_bytes())?;
         w.write_all(&y.to_be_bytes())?;
         Ok(())
+    }
+
+    /// Map coordinates from the displayed widget to the remote framebuffer,
+    /// accounting for the letterboxing used to preserve the desktop aspect ratio.
+    pub fn pointer_scaled(
+        &self,
+        x: f64,
+        y: f64,
+        view_width: f64,
+        view_height: f64,
+        buttons: u8,
+    ) -> Result<()> {
+        if self.width == 0 || self.height == 0 || view_width <= 0.0 || view_height <= 0.0 {
+            return Ok(());
+        }
+        let scale = (view_width / self.width as f64).min(view_height / self.height as f64);
+        let drawn_width = self.width as f64 * scale;
+        let drawn_height = self.height as f64 * scale;
+        let offset_x = (view_width - drawn_width) / 2.0;
+        let offset_y = (view_height - drawn_height) / 2.0;
+        let remote_x = ((x - offset_x) / scale)
+            .floor()
+            .clamp(0.0, (self.width - 1) as f64) as u16;
+        let remote_y = ((y - offset_y) / scale)
+            .floor()
+            .clamp(0.0, (self.height - 1) as f64) as u16;
+        self.pointer(remote_x, remote_y, buttons)
     }
 
     pub fn key(&self, keysym: u32, down: bool) -> Result<()> {
@@ -168,6 +197,10 @@ impl VncClient {
         writer.write_all(&WANTED_PIXEL_FORMAT)?;
         writer.flush()?;
         Self::request_update(&mut writer, false, width, height)?;
+        // The 30-second timeout is for connection setup only. A static desktop
+        // may legitimately send no framebuffer updates for much longer.
+        reader.get_ref().set_read_timeout(None)?;
+        writer.set_read_timeout(None)?;
 
         Ok(Self {
             reader,
@@ -182,6 +215,8 @@ impl VncClient {
     pub fn input(&self) -> VncInput {
         VncInput {
             writer: self.writer.clone(),
+            width: self.width,
+            height: self.height,
         }
     }
 

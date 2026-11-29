@@ -847,18 +847,31 @@ fn build_ui(app: &adw::Application, tx: Sender<UiEvent>, rx: Rc<RefCell<mpsc::Re
         }
         display_focus.grab_focus();
         if let Some(input) = st.borrow().input.clone() {
-            let _ = input.pointer(x as u16, y as u16, *b.borrow());
+            let _ = input.pointer_scaled(
+                x,
+                y,
+                display_focus.width() as f64,
+                display_focus.height() as f64,
+                *b.borrow(),
+            );
         }
     });
     let b = buttons.clone();
     let st = w.state.clone();
+    let display_release = display.clone();
     click.connect_released(move |g, _n, x, y| {
         let btn = g.current_button();
         if (1..=8).contains(&btn) {
             *b.borrow_mut() &= !(1 << (btn - 1));
         }
         if let Some(input) = st.borrow().input.clone() {
-            let _ = input.pointer(x as u16, y as u16, *b.borrow());
+            let _ = input.pointer_scaled(
+                x,
+                y,
+                display_release.width() as f64,
+                display_release.height() as f64,
+                *b.borrow(),
+            );
         }
     });
     display.add_controller(click);
@@ -866,9 +879,16 @@ fn build_ui(app: &adw::Application, tx: Sender<UiEvent>, rx: Rc<RefCell<mpsc::Re
     let motion = gtk::EventControllerMotion::new();
     let b = buttons.clone();
     let st = w.state.clone();
+    let display_motion = display.clone();
     motion.connect_motion(move |_, x, y| {
         if let Some(input) = st.borrow().input.clone() {
-            let _ = input.pointer(x as u16, y as u16, *b.borrow());
+            let _ = input.pointer_scaled(
+                x,
+                y,
+                display_motion.width() as f64,
+                display_motion.height() as f64,
+                *b.borrow(),
+            );
         }
     });
     display.add_controller(motion);
@@ -1618,6 +1638,7 @@ fn bridge_local_tcp(
         }
         let _ = writer.flush();
     }
+    let _ = writer.shutdown(Shutdown::Both);
 }
 
 /// Windows path: RFB идёт через stdin/stdout wsl.exe, сетевые порты не нужны.

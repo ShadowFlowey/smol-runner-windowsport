@@ -6,7 +6,7 @@ set -uo pipefail
 
 CDN="https://dl-cdn.alpinelinux.org/alpine/latest-stable"
 PACKAGES="gcompat xvfb x11vnc socat twm bash dbus ttf-freefont"
-RUNTIME_PACKAGES="dbus harfbuzz alsa-lib e2fsprogs-libs libstdc++ libgcc"
+RUNTIME_PACKAGES="dbus harfbuzz fribidi alsa-lib e2fsprogs-libs libstdc++ libgcc mesa-dri-gallium mesa-egl mesa-gl"
 GLIBC_VERSION="2.44"
 GLIBC_TAG="2.44-amd64-r1"
 
@@ -52,14 +52,14 @@ install_glibc() {
 
 ensure_runtime_packages() {
     local rootfs="$1"
-    [ -f "$rootfs/.alpine-launcher-runtime-ready" ] && return 0
-    emit status "Устанавливаем D-Bus и библиотеки AppImage…"
+    [ -f "$rootfs/.alpine-launcher-runtime-v2-ready" ] && return 0
+    emit status "Устанавливаем D-Bus, библиотеки и программный OpenGL…"
     bwrap --bind "$rootfs" / --proc /proc --dev /dev --tmpfs /tmp \
         --ro-bind-try /etc/resolv.conf /etc/resolv.conf \
         --setenv PATH /usr/sbin:/usr/bin:/sbin:/bin --setenv HOME /root \
         /bin/sh -c "apk add --no-cache $RUNTIME_PACKAGES >/dev/null" \
         || fail "не удалось установить D-Bus и библиотеки AppImage"
-    printf 'runtime packages installed\n' > "$rootfs/.alpine-launcher-runtime-ready"
+    printf 'runtime packages installed\n' > "$rootfs/.alpine-launcher-runtime-v2-ready"
 }
 
 ensure_guest_identity() {
@@ -83,6 +83,12 @@ chmod 700 /run/user/1000
 rm -f /run/vnc/vnc.sock
 unset WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR
 export XDG_RUNTIME_DIR=/run/user/1000
+export LIBGL_ALWAYS_SOFTWARE=1
+export GALLIUM_DRIVER=llvmpipe
+export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
+export GDK_BACKEND=x11
+export SDL_VIDEODRIVER=x11
+export WINIT_X11_SCALE_FACTOR=1
 Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
 xvfb_pid=$!
 i=0
