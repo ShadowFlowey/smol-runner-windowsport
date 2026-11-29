@@ -747,7 +747,7 @@ fn build_ui(app: &adw::Application, tx: Sender<UiEvent>, rx: Rc<RefCell<mpsc::Re
         progress_bar,
         spinner,
         log,
-        picture,
+        picture: picture.clone(),
         log_revealer,
         settings_switch,
         settings_version,
@@ -821,6 +821,7 @@ fn build_ui(app: &adw::Application, tx: Sender<UiEvent>, rx: Rc<RefCell<mpsc::Re
     // ── Ввод с VNC ─────────────────────────────────────────────────────
     let buttons = Rc::new(RefCell::new(0u8));
     let key = gtk::EventControllerKey::new();
+    key.set_propagation_phase(gtk::PropagationPhase::Capture);
     let st = w.state.clone();
     key.connect_key_pressed(move |_, k, _code, _mods| {
         if let Some(input) = st.borrow().input.clone() {
@@ -837,9 +838,11 @@ fn build_ui(app: &adw::Application, tx: Sender<UiEvent>, rx: Rc<RefCell<mpsc::Re
     display.add_controller(key);
 
     let click = gtk::GestureClick::new();
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
     let b = buttons.clone();
     let st = w.state.clone();
     let display_focus = display.clone();
+    let picture_pressed = picture.clone();
     click.connect_pressed(move |g, _n, x, y| {
         let btn = g.current_button();
         if (1..=8).contains(&btn) {
@@ -850,15 +853,15 @@ fn build_ui(app: &adw::Application, tx: Sender<UiEvent>, rx: Rc<RefCell<mpsc::Re
             let _ = input.pointer_scaled(
                 x,
                 y,
-                display_focus.width() as f64,
-                display_focus.height() as f64,
+                picture_pressed.width() as f64,
+                picture_pressed.height() as f64,
                 *b.borrow(),
             );
         }
     });
     let b = buttons.clone();
     let st = w.state.clone();
-    let display_release = display.clone();
+    let picture_release = picture.clone();
     click.connect_released(move |g, _n, x, y| {
         let btn = g.current_button();
         if (1..=8).contains(&btn) {
@@ -868,30 +871,31 @@ fn build_ui(app: &adw::Application, tx: Sender<UiEvent>, rx: Rc<RefCell<mpsc::Re
             let _ = input.pointer_scaled(
                 x,
                 y,
-                display_release.width() as f64,
-                display_release.height() as f64,
+                picture_release.width() as f64,
+                picture_release.height() as f64,
                 *b.borrow(),
             );
         }
     });
-    display.add_controller(click);
+    picture.add_controller(click);
 
     let motion = gtk::EventControllerMotion::new();
+    motion.set_propagation_phase(gtk::PropagationPhase::Capture);
     let b = buttons.clone();
     let st = w.state.clone();
-    let display_motion = display.clone();
+    let picture_motion = picture.clone();
     motion.connect_motion(move |_, x, y| {
         if let Some(input) = st.borrow().input.clone() {
             let _ = input.pointer_scaled(
                 x,
                 y,
-                display_motion.width() as f64,
-                display_motion.height() as f64,
+                picture_motion.width() as f64,
+                picture_motion.height() as f64,
                 *b.borrow(),
             );
         }
     });
-    display.add_controller(motion);
+    picture.add_controller(motion);
 
     // ── Кнопки ─────────────────────────────────────────────────────────
     let ww = w.clone();

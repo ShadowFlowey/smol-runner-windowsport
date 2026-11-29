@@ -30,6 +30,7 @@ export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
 export GDK_BACKEND=x11
 export SDL_VIDEODRIVER=x11
 export WINIT_X11_SCALE_FACTOR=1
+export SLINT_BACKEND=winit-software
 Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
 xvfb_pid=$!
 i=0
